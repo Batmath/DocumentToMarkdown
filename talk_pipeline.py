@@ -9,6 +9,8 @@ Uses batch Vision AI processing to extract slide content and generate narrative 
 import os
 import re
 import html
+import json
+import time
 import base64
 import argparse
 from pathlib import Path
@@ -35,13 +37,18 @@ class TalkPipeline:
     """
 
     VISION_MODEL = LazyModel("sonnet", "VISION_MODEL")
-    SLIDES_PER_BATCH = 5
-    MAX_CONCURRENT_BATCHES = 5
+    SLIDE_WORKERS = 4                   # slides of one talk read at the same time (one model call per slide)
     RENDER_DPI = 150
     MAX_IMAGE_DIMENSION = 1568
-    MAX_TOKENS_SLIDE_EXTRACTION = 8192
+    SLIDE_MAX_TOKENS_STEPS = (2048, 4096, 8192)    # output limits tried in turn when a slide's reply is cut off
+    HEADER_MAX_TOKENS_STEPS = (1024, 2048)
+    HEADER_SLIDES = 3                   # the title and the speaker are read from the first slides ...
+    HEADER_SLIDES_WIDE = 8              # ... and, when those give neither, from this many
+    RETRY_WAITS = (10, 30, 90)          # seconds before each new try when the model service fails or is unavailable
     MAX_TOKENS_SUMMARY = 2048
     MAX_TOKENS_TAKEAWAYS = 1024
+    SUMMARY_PART_CHARS = 40000          # slide text sent to one summary call; a longer talk is summarised in parts that are then combined
+    NOT_STATED = 'not stated on the first slides'
 
     NAMING_SCHEMES = {
         'default': 'talk_{talk_number}_{session_code}_{speaker}_{title_slug}',
@@ -49,7 +56,7 @@ class TalkPipeline:
         'dated': '{date}_{session_code}_{speaker}_{title_slug}',
     }
 
-    def __init__(self, talks_folder: str, metadata_excel: str, output_dir: str = "output_talks",
+    def __init__(self, talks_folder: str, metadata_excel: Optional[str] = None, output_dir: str = "output_talks",
                  recursive: bool = False, naming: str = "default"):
         self.talks_folder = Path(talks_folder)
         self.output_dir = Path(output_dir)
@@ -68,7 +75,8 @@ class TalkPipeline:
             if match:
                 self._processed_keys.add(f"{match.group(1)}_{match.group(2)}")
 
-        self.metadata_excel = Path(metadata_excel)
+        # The abstracts workbook is optional: without it (or with one that cannot be read) a talk is processed from its slides alone.
+        self.metadata_excel = Path(metadata_excel) if metadata_excel else None
         self.metadata_df = None
         self._load_metadata()
 
@@ -81,7 +89,10 @@ class TalkPipeline:
                 os.environ['TESSDATA_PREFIX'] = tessdata_dir
 
     def _load_metadata(self):
-        """Load abstracts metadata from Excel."""
+        """Load abstracts metadata from Excel, when a workbook was given and can be read."""
+        if self.metadata_excel is None:
+            logger.info("No abstracts workbook given: talks are processed from their slides alone")
+            return
         try:
             import pandas as pd
             self.metadata_df = pd.read_excel(self.metadata_excel, sheet_name='Sheet1')
@@ -203,21 +214,6 @@ class TalkPipeline:
 
         return None
 
-    def convert_pdf_to_slide_images(self, pdf_path: Path) -> List[Any]:
-        """Convert all pages of a talk PDF to PIL images."""
-        import pdf_utils
-
-        num_pages = pdf_utils.page_count(pdf_path)
-        logger.info(f"Converting {num_pages} slides at {self.RENDER_DPI} DPI...")
-
-        rendered = pdf_utils.render_pages(pdf_path, dpi=self.RENDER_DPI)
-        if not rendered:
-            return []
-        images = [rendered[i] for i in sorted(rendered.keys())]
-        if images:
-            logger.info(f"Converted {len(images)} slides ({images[0].size[0]}x{images[0].size[1]} px)")
-        return images
-
     def ocr_slide_images(self, slide_images: List[Any]) -> List[str]:
         """Run OCR on each slide image to extract text as RAG context for Vision AI."""
         try:
@@ -263,131 +259,206 @@ class TalkPipeline:
             logger.error(f"Error encoding image: {e}")
             return None, None
 
-    def extract_slides_batch(self, encoded_images: List[Tuple[str, str]], batch_start: int,
-                            ocr_texts: List[str] = None) -> str:
-        """Extract content from a batch of slides using Vision AI with OCR as RAG context.
+    # ── model access ─────────────────────────────────────────────────────────────────────────
+    def _call(self, content: List[Dict], steps: Tuple[int, ...]) -> Tuple[str, bool]:
+        """One model call. It is tried again after a wait when the service fails, and with a larger output limit when the reply is cut off.
 
-        Args:
-            encoded_images: List of (base64_data, media_type) tuples, pre-encoded.
-            batch_start: Index of the first slide in this batch (0-based).
-            ocr_texts: OCR reference text per slide.
-        """
+        Returns (text, complete). complete is False when the reply was still cut off at the last limit, or when the call failed every time."""
         client = self.get_anthropic_client()
-        if not client:
-            return ""
-
-        content_blocks = []
-        for i, (img_b64, media_type) in enumerate(encoded_images):
-            content_blocks.append({
-                "type": "image",
-                "source": {"type": "base64", "media_type": media_type, "data": img_b64}
-            })
-            ocr_context = ""
-            if ocr_texts and i < len(ocr_texts) and ocr_texts[i]:
-                ocr_context = f"\n[OCR reference: {ocr_texts[i][:500]}]"
-            content_blocks.append({
-                "type": "text",
-                "text": f"[Slide {batch_start + i + 1}]{ocr_context}"
-            })
-
-        content_blocks.append({
-            "type": "text",
-            "text": """For each slide above, extract ALL text content and describe any figures, charts, or diagrams.
-Use the OCR reference text (if provided) as a guide — it may contain errors, so verify against the image and correct mistakes.
-
-Format your response as:
-
-## Slide N: [Slide Title or Topic]
-**Text content**: [All text on the slide, corrected and complete]
-**Visual elements**: [Description of any figures, charts, plots, diagrams — what they show, axes, legends, key data points]
-**Key point**: [One-sentence summary of what this slide communicates]
-
-Be thorough — include all bullet points, labels, legends, axis titles, and footnotes.
-For title slides, section dividers, or acknowledgments/disclosures, note them briefly.
-Do NOT skip any data-containing slides."""
-        })
-
+        if client is None:
+            return '', False
+        message = None
+        for max_tokens in steps:
+            message = None
+            for wait in (0,) + self.RETRY_WAITS:
+                if wait:
+                    time.sleep(wait)
+                try:
+                    message = client.messages.create(model=self.VISION_MODEL, max_tokens=max_tokens,
+                                                     messages=[{"role": "user", "content": content}])
+                    break
+                except Exception as exc:
+                    logger.warning(f"Model call failed: {type(exc).__name__}: {str(exc)[:160]}")
+            if message is None:
+                logger.error("Model call failed after every retry")
+                return '', False
+            if getattr(message, "stop_reason", None) != "max_tokens":
+                break
+            logger.warning(f"Reply hit the {max_tokens}-token limit")
         try:
-            message = client.messages.create(
-                model=self.VISION_MODEL,
-                max_tokens=self.MAX_TOKENS_SLIDE_EXTRACTION,
-                messages=[{"role": "user", "content": content_blocks}]
-            )
-            result = first_text(message)
-            logger.info(f"  Batch {batch_start+1}-{batch_start+len(encoded_images)}: "
-                       f"{len(result)} chars (in:{message.usage.input_tokens}, out:{message.usage.output_tokens})")
-            return result
-        except Exception as e:
-            logger.error(f"Error in batch slide extraction: {e}")
-            return ""
+            text = first_text(message)
+        except Exception:
+            return '', False
+        return text, getattr(message, "stop_reason", None) != "max_tokens"
 
-    def extract_all_slides(self, slide_images: List[Any]) -> Tuple[str, int]:
-        """Run OCR on all slides, then process in concurrent batches with Vision AI.
+    # ── slide images ─────────────────────────────────────────────────────────────────────────
+    @staticmethod
+    def trim_margins(image):
+        """Cut away the black frame or white margin around a slide, keeping a small border.
 
-        Returns:
-            Tuple of (slide_content, total_ocr_chars)
-        """
-        logger.info("Running OCR pre-pass on all slides...")
-        ocr_texts = self.ocr_slide_images(slide_images)
-        total_ocr_chars = sum(len(t) for t in ocr_texts)
+        Recordings and photographs of slides come inside large uniform bars; trimming them lets the model read the
+        slide at a higher effective resolution. The crop is only applied when it removes a real margin."""
+        try:
+            from PIL import Image, ImageChops
+            rgb = image.convert('RGB')
+            w, h = rgb.size
+            best = None
+            for background in ((0, 0, 0), (255, 255, 255)):
+                diff = ImageChops.difference(rgb, Image.new('RGB', rgb.size, background)).convert('L').point(lambda v: 255 if v > 24 else 0)
+                box = diff.getbbox()
+                if box and (best is None or (box[2] - box[0]) * (box[3] - box[1]) < (best[2] - best[0]) * (best[3] - best[1])):
+                    best = box
+            if not best:
+                return image
+            left, top, right, bottom = best
+            pad = int(0.01 * max(w, h))
+            left, top, right, bottom = max(0, left - pad), max(0, top - pad), min(w, right + pad), min(h, bottom + pad)
+            kept = ((right - left) * (bottom - top)) / float(w * h)
+            # only trim when at least a fifth of the page is margin, and never to a sliver
+            if kept < 0.8 and (right - left) > 0.15 * w and (bottom - top) > 0.15 * h:
+                return image.crop((left, top, right, bottom))
+        except Exception:
+            pass
+        return image
 
-        logger.info("Encoding slide images to base64 per batch...")
-        total_slides = len(slide_images)
-        batches = []
-        for batch_start in range(0, total_slides, self.SLIDES_PER_BATCH):
-            batch_end = min(batch_start + self.SLIDES_PER_BATCH, total_slides)
-            # Encode only this batch's images, then free them immediately
-            batch_encoded = []
-            for idx in range(batch_start, batch_end):
-                img_b64, media_type = self.encode_image_to_base64(slide_images[idx])
-                if img_b64 is not None:
-                    batch_encoded.append((img_b64, media_type))
-                else:
-                    batch_encoded.append(("", "image/jpeg"))
-                # Free the PIL image immediately after encoding
+    def render_slide(self, pdf_path: Path, index: int):
+        """Render one page. A page too large for the renderer is rendered again at a lower DPI. Returns a PIL image or None."""
+        import fitz
+        from PIL import Image
+        Image.MAX_IMAGE_PIXELS = 300_000_000
+        with fitz.open(str(pdf_path)) as doc:
+            page = doc[index]
+            for dpi in (self.RENDER_DPI, max(50, self.RENDER_DPI // 2)):
                 try:
-                    slide_images[idx].close()
-                except Exception:
-                    pass
-                slide_images[idx] = None
-            batches.append((batch_start, batch_encoded,
-                           ocr_texts[batch_start:batch_end]))
-        del slide_images
+                    zoom = dpi / 72
+                    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
+                    return Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                except Exception as exc:
+                    logger.warning(f"Page {index + 1} did not render at {dpi} DPI: {str(exc)[:80]}")
+        return None
 
-        workers = min(self.MAX_CONCURRENT_BATCHES, len(batches))
-        logger.info(f"Sending {len(batches)} batches with concurrency={workers}...")
-        results = [None] * len(batches)
+    def _encode_slide(self, image) -> Tuple[Optional[str], Optional[str]]:
+        """Trim the slide's margin, then encode it for the model."""
+        return self.encode_image_to_base64(self.trim_margins(image))
 
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            future_to_idx = {}
-            for idx, (batch_start, batch_encoded, batch_ocr) in enumerate(batches):
-                future = executor.submit(self.extract_slides_batch, batch_encoded, batch_start, batch_ocr)
-                future_to_idx[future] = idx
+    # ── reading ──────────────────────────────────────────────────────────────────────────────
+    SLIDE_PROMPT = """This image is one slide of a scientific conference talk. It may be a clean slide, a screen recording with a black frame and the speaker's webcam in a corner, or a photograph of a screen taken from the audience.
+{ocr}
+Read the slide and answer in exactly this format, with nothing before or after it:
 
-            for future in as_completed(future_to_idx):
-                idx = future_to_idx[future]
-                batch_start = batches[idx][0]
-                batch_end = batch_start + len(batches[idx][1])
-                try:
-                    results[idx] = future.result()
-                except Exception as e:
-                    logger.error(f"Batch {batch_start+1}-{batch_end} failed: {e}")
-                    results[idx] = ""
+TEXT:
+<ALL the text printed on the slide, corrected and complete, in reading order. Be thorough: every bullet, label, legend entry, axis title, footnote, citation, table cell and the words of logos. Also every number printed on a chart: axis tick values (for example 0, 20, 40, 60), values written on or beside bars and points, sample sizes (n=), p-values and significance marks, scale bars. Put the slide's title on the first line. Use "- " bullets for bullets and markdown tables for tables. Group the printed items by what they are or by the visible property that groups them on the slide, one group per line, each starting with a short label, for example "Title:", "Legend:", "X-axis:", "Y-axis ticks:", "Caption:", "Citation:", "Table:", and, for items shown in groups, the group as it appears: "Green circles: Item A1; Item A2", "Red circles: Item B1, Item B2, Item B3", "Left panel, x-axis: ...", "Captions: ...". Keep the label short and let the printed words follow it. The label may say which group an item belongs to (its colour, side or panel); do not write sentences about the layout, do not say what a shape or a picture looks like, and do not summarise or interpret. If part of the text is hidden (for example by the speaker's webcam or by glare) write [hidden] where it is, and do not guess the missing words. If a caption was added below a photograph of the slide and is not part of the slide, put it after the text on its own line starting "Caption added below the slide:".>
 
-        all_content = [r for r in results if r]
-        return "\n\n".join(all_content), total_ocr_chars
+VISUAL:
+<If the slide shows a figure, chart, plot, microscopy or other image, photograph, diagram or schematic, describe each one in detail: what kind it is, what the axes show, the groups or series, the values and trends that can be read, statistics shown, and what the authors conclude from it. Do not describe the speaker's webcam, the video-player controls or the black frame, and do not say that they are present; mention the webcam only to say which words or parts of a figure it hides. If the slide has no visual element beyond text and logos, write exactly: none>
 
-    def generate_summary_and_takeaways(self, slide_content: str, file_info: Dict,
-                                       abstract: Optional[Dict]) -> Tuple[str, str]:
-        """Generate executive summary and key takeaways in a single API call.
+KEY POINT:
+<one sentence: what this slide communicates>"""
 
-        Returns:
-            Tuple of (executive_summary, key_takeaways)
-        """
-        client = self.get_anthropic_client()
-        if not client:
-            return "", ""
+    HEADER_PROMPT = """These are the first slides of a scientific conference talk. Give the title of the talk and the people it names, exactly as the slides state them.
 
+Answer with JSON only, in this shape:
+{"title": "...", "speakers": "...", "authors": "...", "affiliations": "...", "event": "..."}
+
+Rules: use null for anything the slides do not state. Do not use anything except what is written on the slides.
+- "speakers": the person or people who PRESENT the talk, only when the slides say so or the title slide lists a single person. A title slide that lists several authors does not say which of them presents: then "speakers" is null.
+- "authors": every author the title slide lists, in the order printed, as printed (leave out footnote marks). null if it lists none.
+- A slide that is only a session outline listing several people, or a slide of a different talk, gives neither the speaker nor the authors of this one: use null.
+- "event" is the meeting and date if shown (for example "AACR April 17 2026")."""
+
+    @staticmethod
+    def _split_slide_reply(reply: str) -> Dict[str, str]:
+        """Split a slide reply into text, key point and visual. A reply without the markers is taken as text."""
+        # A marker is a line that starts with the name and a colon, with or without bold marks around it: TEXT:  **TEXT:**  **TEXT**:
+        marks = [(m.start(), m.end(), m.group(1))
+                 for m in re.finditer(r'(?m)^[ \t]*(?:\*\*)?(TEXT|KEY POINT|VISUAL)(?:\*\*)?[ \t]*:[ \t]*(?:\*\*)?[ \t]*', reply)]
+        if not marks:
+            return {'text': reply.strip(), 'key_point': '', 'visual': ''}
+        parts = {}
+        for i, (start, end, name) in enumerate(marks):
+            stop = marks[i + 1][0] if i + 1 < len(marks) else len(reply)
+            parts[name] = reply[end:stop].strip()
+        visual = parts.get('VISUAL', '')
+        if re.fullmatch(r'(?i)\W*none\W*', visual):
+            visual = ''
+        return {'text': parts.get('TEXT', ''), 'key_point': parts.get('KEY POINT', ''), 'visual': visual}
+
+    def read_slide(self, pdf_path: Path, index: int, ocr_text: str = '') -> Dict[str, Any]:
+        """Render and read one slide. Returns {text, key_point, visual, complete, error}."""
+        blank = {'text': '', 'key_point': '', 'visual': '', 'complete': False}
+        image = self.render_slide(pdf_path, index)
+        if image is None:
+            return dict(blank, error='the page could not be rendered')
+        data, media = self._encode_slide(image)
+        if data is None:
+            return dict(blank, error='the page could not be encoded')
+        ocr = f"\n[Reference text read by OCR, which may contain errors; check it against the image: {ocr_text[:500]}]\n" if ocr_text else ''
+        reply, complete = self._call([
+            {"type": "image", "source": {"type": "base64", "media_type": media, "data": data}},
+            {"type": "text", "text": self.SLIDE_PROMPT.replace('{ocr}', ocr)}], self.SLIDE_MAX_TOKENS_STEPS)
+        if not reply:
+            return dict(blank, error='the model returned nothing for this slide')
+        return dict(self._split_slide_reply(reply), complete=complete, error=None)
+
+    def read_slides(self, pdf_path: Path, num_slides: int) -> List[Dict[str, Any]]:
+        """Read every slide, a few at a time, one model call each. The result is in page order, so slide N is always page N."""
+        ocr_texts = self._ocr_pages(pdf_path, num_slides)
+        with ThreadPoolExecutor(max_workers=self.SLIDE_WORKERS) as pool:
+            return list(pool.map(lambda i: self.read_slide(pdf_path, i, ocr_texts[i]), range(num_slides)))
+
+    def _ocr_pages(self, pdf_path: Path, num_slides: int) -> List[str]:
+        """OCR text per page, used only as a reference for the model. Empty strings where OCR is not available."""
+        try:
+            import pytesseract
+            pytesseract.get_tesseract_version()
+        except Exception:
+            logger.info("Tesseract is not available: slides are read from the image alone")
+            return [''] * num_slides
+        texts = []
+        for i in range(num_slides):
+            image = self.render_slide(pdf_path, i)
+            try:
+                texts.append(pytesseract.image_to_string(image).strip() if image is not None else '')
+            except Exception:
+                texts.append('')
+        return texts
+
+    def read_header(self, pdf_path: Path, num_slides: int) -> Dict[str, Optional[str]]:
+        """Title and speaker(s), from the first slides; when those give neither, from the next ones too.
+
+        Some talks open with a session outline or a slide of the chair, and give their own title a few slides in."""
+        header = self._read_header_from(pdf_path, min(self.HEADER_SLIDES, num_slides))
+        if (not header.get('title') or not (header.get('speakers') or header.get('authors'))) and num_slides > self.HEADER_SLIDES:
+            wider = self._read_header_from(pdf_path, min(self.HEADER_SLIDES_WIDE, num_slides))
+            header = {key: header.get(key) or wider.get(key) for key in ('title', 'speakers', 'authors', 'affiliations', 'event')}
+        return header
+
+    def _read_header_from(self, pdf_path: Path, count: int) -> Dict[str, Optional[str]]:
+        content = []
+        for index in range(count):
+            image = self.render_slide(pdf_path, index)
+            if image is None:
+                continue
+            data, media = self._encode_slide(image)
+            if data is None:
+                continue
+            content.append({"type": "text", "text": f"Slide {index + 1}:"})
+            content.append({"type": "image", "source": {"type": "base64", "media_type": media, "data": data}})
+        if not content:
+            return {}
+        content.append({"type": "text", "text": self.HEADER_PROMPT})
+        reply, _ = self._call(content, self.HEADER_MAX_TOKENS_STEPS)
+        match = re.search(r'\{.*\}', reply, re.DOTALL)
+        try:
+            data = json.loads(match.group(0)) if match else {}
+        except json.JSONDecodeError:
+            data = {}
+        return {k: (str(v).strip() if v not in (None, '', 'null') else None) for k, v in data.items()
+                if k in ('title', 'speakers', 'authors', 'affiliations', 'event')}
+
+    def _summary_prompt(self, content: str, file_info: Dict, abstract: Optional[Dict], header: Optional[Dict] = None,
+                        partial: str = '') -> str:
+        """The executive-summary prompt. `partial` is a note added when the content is condensed notes from every part of the talk."""
         abstract_context = ""
         if abstract and abstract.get('abstract_text'):
             abstract_context = f"""
@@ -397,28 +468,16 @@ The published abstract for this talk is:
 ---
 Use this as additional context to validate and enrich your summary.
 """
-
-        MAX_SUMMARY_CONTENT = 40000
-        if len(slide_content) > MAX_SUMMARY_CONTENT:
-            slides = re.split(r'(?=## Slide \d+)', slide_content)
-            kept = []
-            total = 0
-            for s in slides:
-                if total + len(s) > MAX_SUMMARY_CONTENT:
-                    break
-                kept.append(s)
-                total += len(s)
-            content_for_summary = ''.join(kept)
-        else:
-            content_for_summary = slide_content
-
-        prompt = f"""You are summarizing a scientific conference talk by {file_info['speaker_formatted']}.
-Talk title: "{file_info['title']}"
+        header = header or {}
+        title = header.get('title') or file_info['title']
+        speaker = header.get('speakers') or header.get('authors') or file_info['speaker_formatted']
+        return f"""You are summarizing a scientific conference talk by {speaker}.
+Talk title: "{title}"
 Session: {file_info['session_code']}
 {abstract_context}
-Below is the extracted content from all slides in this talk:
+{partial or 'Below is the extracted content from all slides in this talk:'}
 ---
-{content_for_summary}
+{content}
 ---
 
 Produce TWO sections separated by the exact delimiter "---TAKEAWAYS---":
@@ -430,6 +489,7 @@ SECTION 1: Executive Summary (3-5 paragraphs)
 - Note any clinical implications, novel insights, or future directions
 - Capture the overall narrative arc of the presentation
 - Write in scientific prose, not bullet points. Be specific about data and findings.
+- Use only what is in the content above: do not add numbers, names or claims that it does not contain.
 - Do NOT include a heading — start directly with the summary text.
 
 ---TAKEAWAYS---
@@ -440,33 +500,78 @@ SECTION 2: Key Takeaways (4-7 bullet points)
 - Focus on novel results, clinical implications, and methodological advances.
 - Do NOT include a heading — just the bullet points."""
 
-        try:
-            message = client.messages.create(
-                model=self.VISION_MODEL,
-                max_tokens=self.MAX_TOKENS_SUMMARY + self.MAX_TOKENS_TAKEAWAYS,
-                messages=[{"role": "user", "content": prompt}]
-            )
-            response = first_text(message)
-            logger.info(f"Summary + takeaways: {len(response)} chars "
-                       f"(in:{message.usage.input_tokens}, out:{message.usage.output_tokens})")
+    @staticmethod
+    def _slide_digest(number: int, slide: Dict[str, Any]) -> str:
+        """What the summary is written from for one slide: its text, its figure description and its key point, in the order of the file."""
+        if slide.get('error'):
+            return f"## Slide {number}\n(this slide could not be read)\n"
+        parts = [f"## Slide {number}", slide.get('text', '')]
+        if slide.get('visual'):
+            parts.append(f"Figure: {slide['visual']}")
+        if slide.get('key_point'):
+            parts.append(f"Key point: {slide['key_point']}")
+        return '\n'.join(p for p in parts if p) + '\n'
 
-            if "---TAKEAWAYS---" in response:
-                parts = response.split("---TAKEAWAYS---", 1)
-                summary = parts[0].strip()
-                takeaways = parts[1].strip()
-            else:
-                summary = response
-                takeaways = ""
+    def generate_summary_and_takeaways(self, slides: List[Dict[str, Any]], file_info: Dict,
+                                       abstract: Optional[Dict], header: Optional[Dict] = None) -> Tuple[str, str]:
+        """Executive summary and key takeaways from ALL the slides.
 
-            return summary, takeaways
-        except Exception as e:
-            logger.error(f"Error generating summary and takeaways: {e}")
+        A talk whose slides fit in one call is summarised in one call. A longer talk is cut into parts at slide boundaries; each part is
+        condensed to notes (every number, name and result kept), and the summary is written from the notes of the whole talk. No slide is left out.
+
+        Returns:
+            Tuple of (executive_summary, key_takeaways); ('', '') if the model could not be reached.
+        """
+        digests = [self._slide_digest(i + 1, s) for i, s in enumerate(slides)]
+        total = sum(len(d) for d in digests)
+        if total <= self.SUMMARY_PART_CHARS:
+            content, partial = ''.join(digests), ''
+        else:
+            parts, current, size = [], [], 0
+            for d in digests:
+                if current and size + len(d) > self.SUMMARY_PART_CHARS:
+                    parts.append(''.join(current))
+                    current, size = [], 0
+                current.append(d)
+                size += len(d)
+            if current:
+                parts.append(''.join(current))
+            logger.info(f"  Talk text is {total} chars: condensing {len(parts)} parts before the summary")
+            notes = []
+            for n, part in enumerate(parts, 1):
+                note_prompt = (f"These are slides from part {n} of {len(parts)} of a scientific conference talk. Condense them into notes for a later summary. "
+                               "Keep every result, number, statistic, name, method and conclusion, in the order of the talk; leave out layout, logos and conference "
+                               "banners. Write plain prose or short lines, and add nothing that is not in the slides.\n---\n" + part + "\n---")
+                text, complete = self._call([{"type": "text", "text": note_prompt}], (4096, 8192))
+                if not text:
+                    logger.error(f"  Part {n} of {len(parts)} could not be condensed")
+                    return "", ""
+                notes.append(f"[Part {n} of {len(parts)}]\n{text.strip()}")
+            content = '\n\n'.join(notes)
+            partial = (f"Below are condensed notes covering ALL {len(slides)} slides of the talk, in order, in {len(parts)} parts. "
+                       "The summary must cover the whole talk, including its conclusions:")
+
+        prompt = self._summary_prompt(content, file_info, abstract, header, partial)
+        response, complete = self._call([{"type": "text", "text": prompt}], (self.MAX_TOKENS_SUMMARY + self.MAX_TOKENS_TAKEAWAYS, 8192))
+        if not response:
+            logger.error("Error generating summary and takeaways")
             return "", ""
+        logger.info(f"Summary + takeaways: {len(response)} chars")
+        if "---TAKEAWAYS---" in response:
+            summary, takeaways = (p.strip() for p in response.split("---TAKEAWAYS---", 1))
+        else:
+            summary, takeaways = response.strip(), ""
+        return summary, takeaways
 
     def calculate_quality_score(self, slide_content: str, executive_summary: str,
                                key_takeaways: str, num_slides: int,
-                               ocr_chars: int, abstract_matched: bool) -> Dict[str, Any]:
+                               ocr_chars: int, abstract_matched: bool,
+                               slides: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """Calculate quality scores for the extracted talk content.
+
+        `slides` is the per-slide result of read_slides; slide coverage then counts the slides that were really read. The OCR component
+        counts only when OCR ran (it needs Tesseract): without it the other components are re-weighted, so a machine without OCR is not
+        penalised for it.
 
         Returns dictionary with component scores, overall score (0-10), and assessment label.
         """
@@ -493,7 +598,10 @@ SECTION 2: Key Takeaways (4-7 bullet points)
         scores['summary_quality'] = round(min(10, summary_score), 1)
 
         # 4. Slide coverage (0-10): % of slides that produced content
-        slide_headers = len(re.findall(r'## Slide \d+', slide_content))
+        if slides is not None:
+            slide_headers = sum(1 for s in slides if not s.get('error') and s.get('complete', True))
+        else:
+            slide_headers = len(re.findall(r'## Slide \d+', slide_content))
         coverage_ratio = slide_headers / max(num_slides, 1)
         scores['slide_coverage'] = round(min(10, coverage_ratio * 10), 1)
 
@@ -508,6 +616,10 @@ SECTION 2: Key Takeaways (4-7 bullet points)
             'slide_coverage': 0.20,
             'abstract_enrichment': 0.10,
         }
+        if ocr_chars <= 0:
+            # OCR did not run: leave its component out and share its weight among the others in proportion
+            weights = {k: w / (1 - weights['ocr_support']) for k, w in weights.items() if k != 'ocr_support'}
+            scores['ocr_support'] = None
         overall = sum(scores[k] * weights[k] for k in weights)
         overall = round(max(0, min(10, overall)), 1)
         scores['overall'] = overall
@@ -523,7 +635,8 @@ SECTION 2: Key Takeaways (4-7 bullet points)
 
         logger.info(f"  Quality breakdown:")
         logger.info(f"    Content coverage: {scores['content_coverage']:.1f}/10 (weight 0.30)")
-        logger.info(f"    OCR support: {scores['ocr_support']:.1f}/10 (weight 0.15)")
+        logger.info("    OCR support: not used (OCR did not run)" if scores['ocr_support'] is None
+                    else f"    OCR support: {scores['ocr_support']:.1f}/10 (weight 0.15)")
         logger.info(f"    Summary quality: {scores['summary_quality']:.1f}/10 (weight 0.25)")
         logger.info(f"    Slide coverage: {scores['slide_coverage']:.1f}/10 (weight 0.20)")
         logger.info(f"    Abstract enrichment: {scores['abstract_enrichment']:.1f}/10 (weight 0.10)")
@@ -536,12 +649,44 @@ SECTION 2: Key Takeaways (4-7 bullet points)
         """Escape a string for safe YAML double-quoted output."""
         return value.replace('\\', '\\\\').replace('"', '\\"')
 
+    @staticmethod
+    def _quote(block: str) -> str:
+        """Block-quote a model-written description; headings inside it become bold lines so they do not look like slides."""
+        rows = []
+        for row in block.split('\n'):
+            if re.match(r'^\s*#{1,6}\s', row):
+                row = '**' + re.sub(r'^\s*#{1,6}\s*(.+?)\s*#*\s*$', r'\1', row).replace('**', '').strip() + '**'
+            rows.append(f'> {row}' if row.strip() else '>')
+        return '\n'.join(rows)
+
+    @staticmethod
+    def _demote(text: str) -> str:
+        """The slide's own headings become bold lines, so that '## Slide N' stays the only heading level inside the body."""
+        return '\n'.join(('**' + re.sub(r'^\s*#{1,6}\s*(.+?)\s*#*\s*$', r'\1', ln).replace('**', '').strip() + '**')
+                         if re.match(r'^\s*#{1,6}\s', ln) else ln for ln in text.split('\n'))
+
+    def _session_line(self, file_info: Dict, abstract: Optional[Dict]) -> str:
+        """The session, from the abstracts workbook when it has one, else from the code in the file name (and said to be from there)."""
+        session_title = abstract.get('session_title') if abstract else None
+        code = file_info.get('session_code') or ''
+        if session_title:
+            return f"{code} — {session_title}" if code else session_title
+        if code and re.fullmatch(r'[A-Za-z]{2,6}\d{2,5}', code):
+            return f"{code} (session code from the file name; no session title available)"
+        return f"{self.NOT_STATED.replace('first slides', 'file name or abstracts')}"
+
     def generate_markdown(self, file_info: Dict, abstract: Optional[Dict],
-                         slide_content: str, executive_summary: str,
-                         key_takeaways: str, num_slides: int,
-                         quality_scores: Dict = None) -> str:
-        """Generate the final structured markdown document."""
+                          slides: List[Dict[str, Any]], executive_summary: str,
+                          key_takeaways: str, num_slides: int,
+                          quality_scores: Dict = None, header: Optional[Dict] = None,
+                          pdf_name: str = '') -> str:
+        """Generate the final markdown: front matter, header (title, speaker, affiliation, event, session), executive summary,
+        abstract, then one section per slide (its text, its key point and, for a figure, a quoted vision description), then the takeaways."""
+        header = header or {}
         md = []
+        unread = [i + 1 for i, s in enumerate(slides) if s.get('error') or not s.get('complete', True)]
+        title = header.get('title')
+        speakers = header.get('speakers')
 
         # YAML frontmatter
         md.append("---")
@@ -549,8 +694,8 @@ SECTION 2: Key Takeaways (4-7 bullet points)
         md.append(f"session_code: {file_info['session_code']}")
         if abstract and abstract.get('session_title'):
             md.append(f"session_title: \"{self._yaml_escape(abstract['session_title'])}\"")
-        md.append(f"speaker: \"{self._yaml_escape(file_info['speaker_formatted'])}\"")
-        md.append(f"title: \"{self._yaml_escape(file_info['title'])}\"")
+        md.append(f"speaker: \"{self._yaml_escape(speakers or file_info['speaker_formatted'])}\"")
+        md.append(f"title: \"{self._yaml_escape(title or file_info['title'])}\"")
         md.append(f"num_slides: {num_slides}")
         if abstract:
             if abstract.get('abstract_number'):
@@ -561,23 +706,40 @@ SECTION 2: Key Takeaways (4-7 bullet points)
                 md.append(f"start_time: \"{self._yaml_escape(abstract['start_time'])}\"")
         md.append(f"processing_date: {datetime.now().strftime('%Y-%m-%d')}")
         md.append(f"vision_model: {self.VISION_MODEL}")
+        if pdf_name:
+            md.append(f"source_file: {pdf_name}")
+        if unread:
+            md.append(f"slides_not_fully_read: [{', '.join(str(n) for n in unread)}]")
         if quality_scores:
             md.append(f"quality_overall: {quality_scores['overall']}/10")
             md.append(f"quality_assessment: {quality_scores['assessment']}")
         md.append("---\n")
 
-        # Title and header
-        md.append(f"# {file_info['title']}\n")
-        md.append(f"**Speaker**: {file_info['speaker_formatted']}")
-        session_title = abstract['session_title'] if abstract and abstract.get('session_title') else ''
-        if session_title:
-            md.append(f"**Session**: {file_info['session_code']} — {session_title}")
+        # Header. The title and the speaker are those the first slides state; where they state none, the heading is the file name
+        # and the file says so, so that a name taken from the file is never passed off as read from the slides.
+        md.append(f"# {title or (pdf_name[:-4] if pdf_name.lower().endswith('.pdf') else pdf_name) or file_info['title']}\n")
+        if not title:
+            md.append(f"**Title**: {self.NOT_STATED} (the heading above is the file name)\n")
+        if speakers:
+            md.append(f"**Speaker(s)**: {speakers}")
+            if header.get('authors') and header['authors'] != speakers:
+                md.append(f"\n**Authors (title slide)**: {header['authors']}")
+        elif header.get('authors'):
+            # The title slide lists authors without saying who presents: the speaker is not named, and not picked from the list.
+            md.append(f"**Speaker(s)**: not stated on the first slides (the title slide lists the authors below)")
+            md.append(f"\n**Authors (title slide)**: {header['authors']}")
         else:
-            md.append(f"**Session**: {file_info['session_code']}")
+            md.append(f"**Speaker(s)**: {self.NOT_STATED}")
+        if header.get('affiliations'):
+            md.append(f"\n**Affiliation(s)**: {header['affiliations']}")
+        if header.get('event'):
+            md.append(f"\n**Event**: {header['event']}")
+        md.append(f"\n**Session**: {self._session_line(file_info, abstract)}")
         if abstract and abstract.get('authors'):
-            md.append(f"\n**Authors**: {abstract['authors']}")
+            md.append(f"\n**Authors (abstract)**: {abstract['authors']}")
         if abstract and abstract.get('companies'):
-            md.append(f"\n**Affiliations**: {abstract['companies']}")
+            md.append(f"\n**Affiliations (abstract)**: {abstract['companies']}")
+        md.append(f"\n**Slides**: {num_slides}")
         md.append("\n---\n")
 
         # Executive Summary
@@ -592,16 +754,30 @@ SECTION 2: Key Takeaways (4-7 bullet points)
             md.append(f"{abstract['abstract_text']}\n")
             md.append("---\n")
 
-        # Slide Content
-        if slide_content:
-            md.append("## Slide Content\n")
-            md.append(slide_content)
-            md.append("\n---\n")
+        # Slides: the number is the page number, always
+        md.append("## Slide Content\n")
+        for number, slide in enumerate(slides, 1):
+            md.append(f"### Slide {number}\n")
+            if slide.get('error'):
+                md.append(f"*This slide could not be read: {slide['error']}.*\n")
+                continue
+            md.append("**Text content**:\n")
+            md.append(f"{self._demote(slide['text']) if slide.get('text') else '*No text on this slide.*'}\n")
+            if slide.get('visual'):
+                md.append("> **[Vision description]**\n>\n" + self._quote(slide['visual']) + "\n")
+            if slide.get('key_point'):
+                md.append(f"**Key point**: {slide['key_point']}\n")
+            if not slide.get('complete', True):
+                md.append("*The model's reply for this slide was cut off; the text above may be incomplete.*\n")
+        md.append("---\n")
 
         # Key Takeaways
         if key_takeaways:
             md.append("## Key Takeaways\n")
             md.append(f"{key_takeaways}\n")
+            md.append("---\n")
+        md.append("*Slide text read by a vision model; the quoted \"Vision description\" blocks are the model's description of each figure, "
+                  "and the executive summary, key points and takeaways are written by the model from the slides, not the speaker's wording.*\n")
 
         return "\n".join(md)
 
@@ -639,17 +815,15 @@ SECTION 2: Key Takeaways (4-7 bullet points)
             logger.error(f"  File too large: {file_size_mb:.1f}MB (max 500MB) — skipping")
             return False
 
-        # Step 1: Parse filename
+        # Step 1: Parse filename (a fallback for the header; the slides are what the header is read from)
         file_info = self.parse_filename(pdf_path)
-        logger.info(f"  Speaker: {file_info['speaker_formatted']}")
-        logger.info(f"  Session: {file_info['session_code']}")
-        logger.info(f"  Title: {file_info['title']}")
+        logger.info(f"  Session code from the file name: {file_info['session_code']}")
 
         if skip_existing and self.check_if_processed(file_info):
             logger.info(f"  Already processed — skipping")
             return True
 
-        # Step 2: Match abstract
+        # Step 2: Match abstract (only when an abstracts workbook was given)
         abstract = self.match_abstract(file_info)
         if abstract:
             logger.info(f"  Abstract matched (score={abstract['match_score']}): "
@@ -657,40 +831,51 @@ SECTION 2: Key Takeaways (4-7 bullet points)
         else:
             logger.info(f"  No abstract match — will rely on slide content only")
 
-        # Step 3: Convert slides to images
-        logger.info("\n--- Converting slides to images ---")
-        slide_images = self.convert_pdf_to_slide_images(pdf_path)
-        if not slide_images:
-            logger.error("Failed to convert PDF to images")
+        # Step 3: Count the slides
+        try:
+            import fitz
+            with fitz.open(str(pdf_path)) as doc:
+                num_slides = len(doc)
+        except Exception as exc:
+            logger.error(f"Failed to open the PDF: {exc}")
             self.log_processing(file_info, 0, 0, 0, 0, abstract is not None, None, "FAILED_CONVERSION")
             return False
-        num_slides = len(slide_images)
-
-        # Step 4: Extract slide content via Vision AI (with OCR pre-pass)
-        logger.info(f"\n--- Extracting content from {num_slides} slides ---")
-        slide_content, ocr_chars = self.extract_all_slides(slide_images)
-        if not slide_content:
-            logger.error("Failed to extract slide content")
-            self.log_processing(file_info, num_slides, ocr_chars, 0, 0,
-                              abstract is not None, None, "FAILED_EXTRACTION")
+        if num_slides == 0:
+            logger.error("The PDF has no pages")
+            self.log_processing(file_info, 0, 0, 0, 0, abstract is not None, None, "FAILED_CONVERSION")
             return False
+
+        # Step 4: Read the slides (one model call each, page order kept) and, at the same time, the title and speaker
+        logger.info(f"\n--- Reading {num_slides} slides ---")
+        with ThreadPoolExecutor(max_workers=1) as side:
+            header_future = side.submit(self.read_header, pdf_path, num_slides)
+            slides = self.read_slides(pdf_path, num_slides)
+            header = header_future.result()
+        if all(s.get('error') for s in slides):
+            logger.error("No slide could be read")
+            self.log_processing(file_info, num_slides, 0, 0, 0, abstract is not None, None, "FAILED_EXTRACTION")
+            return False
+        slide_content = ''.join(self._slide_digest(i + 1, s) for i, s in enumerate(slides))
+        unread = [i + 1 for i, s in enumerate(slides) if s.get('error') or not s.get('complete', True)]
+        if unread:
+            logger.warning(f"  Slides not fully read: {unread}")
         logger.info(f"Total extracted content: {len(slide_content)} chars")
 
-        # Step 5: Generate executive summary + key takeaways (single API call)
+        # Step 5: Executive summary + key takeaways, from all the slides
         logger.info("\n--- Generating executive summary and key takeaways ---")
-        executive_summary, key_takeaways = self.generate_summary_and_takeaways(
-            slide_content, file_info, abstract
-        )
+        executive_summary, key_takeaways = self.generate_summary_and_takeaways(slides, file_info, abstract, header)
 
         # Step 6: Quality assessment
         logger.info("\n--- Quality Assessment ---")
+        ocr_chars = 0
         quality_scores = self.calculate_quality_score(
             slide_content=slide_content,
             executive_summary=executive_summary,
             key_takeaways=key_takeaways,
             num_slides=num_slides,
             ocr_chars=ocr_chars,
-            abstract_matched=abstract is not None
+            abstract_matched=abstract is not None,
+            slides=slides
         )
 
         # Step 7: Generate markdown
@@ -698,11 +883,13 @@ SECTION 2: Key Takeaways (4-7 bullet points)
         markdown = self.generate_markdown(
             file_info=file_info,
             abstract=abstract,
-            slide_content=slide_content,
+            slides=slides,
             executive_summary=executive_summary,
             key_takeaways=key_takeaways,
             num_slides=num_slides,
-            quality_scores=quality_scores
+            quality_scores=quality_scores,
+            header=header,
+            pdf_name=pdf_path.name
         )
 
         # Save output
@@ -714,11 +901,12 @@ SECTION 2: Key Takeaways (4-7 bullet points)
 
         # Log
         self.log_processing(file_info, num_slides, ocr_chars, len(slide_content),
-                           len(executive_summary), abstract is not None, quality_scores, "SAVED")
+                           len(executive_summary), abstract is not None, quality_scores,
+                           "SAVED" if not unread else "SAVED_INCOMPLETE")
 
         logger.info(f"\n{'='*60}")
         logger.info(f"SAVED: {output_path}")
-        logger.info(f"  Slides: {num_slides}")
+        logger.info(f"  Slides: {num_slides}" + (f" ({len(unread)} not fully read)" if unread else ""))
         logger.info(f"  Content: {len(slide_content)} chars")
         logger.info(f"  Summary: {len(executive_summary)} chars")
         logger.info(f"  Quality: {quality_scores['overall']}/10 — {quality_scores['assessment']}")
@@ -738,7 +926,7 @@ SECTION 2: Key Takeaways (4-7 bullet points)
         logger.info(f"Naming: {self._naming}")
         logger.info(f"Skip existing: {skip_existing}")
         logger.info(f"Vision model: {self.VISION_MODEL}")
-        logger.info(f"Batch size: {self.SLIDES_PER_BATCH} slides/call, max {self.MAX_CONCURRENT_BATCHES} concurrent")
+        logger.info(f"Slides: one model call each, {self.SLIDE_WORKERS} at a time")
         logger.info("=" * 70)
 
         pdf_files = self.list_talk_files()
@@ -777,8 +965,8 @@ def main():
     parser.add_argument("--input", "--talks", dest="talks",
                        type=str, required=True,
                        help="Folder containing talk PDFs")
-    parser.add_argument("--metadata", default=r"test_poster\AACR2026_Abstracts.xlsx",
-                       help="Excel file with abstract metadata")
+    parser.add_argument("--metadata", default=None,
+                       help="Optional Excel file with the abstracts (adds the abstract, session title and abstract number when a talk matches one)")
     parser.add_argument("--output", default="output_talks",
                        help="Output directory for markdown files")
     parser.add_argument("--single", default=None,
@@ -805,7 +993,12 @@ def main():
         validate_path(args.talks, must_exist=True, allow_dir=True, allow_file=False)
         validate_output_path(args.output)
         if args.metadata:
-            validate_path(args.metadata, must_exist=True, allow_file=True, allow_dir=False)
+            try:
+                validate_path(args.metadata, must_exist=True, allow_file=True, allow_dir=False)
+            except (ValueError, FileNotFoundError) as e:
+                # The workbook only adds abstracts; without it the talks are processed from their slides.
+                logger.warning(f"Abstracts workbook not used ({e}): talks are processed from their slides alone")
+                args.metadata = None
         if args.single:
             validate_path(args.single, must_exist=True, allow_file=True, allow_dir=False)
     except (ValueError, FileNotFoundError) as e:

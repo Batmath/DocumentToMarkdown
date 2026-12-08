@@ -68,12 +68,17 @@ python patent_pipeline.py --single "path/to/WO2024123456.pdf"
 python patent_pipeline.py --input "path/to/patent_pdfs" --recursive --naming detailed
 ```
 
-**Talks:**
+**Talks** (PDF exports of slides, usually with no selectable text; every slide is read by the vision model):
 ```bash
+python talk_pipeline.py --input "path/to/talk_pdfs" --output "path/to/markdown" --recursive
+# with an abstracts workbook, which adds the abstract, session title and abstract number when a talk matches one (optional):
 python talk_pipeline.py --input "path/to/talk_pdfs" --metadata "abstracts.xlsx"
 # or a single file:
 python talk_pipeline.py --single "path/to/talk.pdf"
 ```
+Each markdown file has a header (title, speaker, affiliation, event and session, read from the first slides),
+an executive summary, then one section per slide with the slide's text, a key point and, where the slide shows a figure,
+a quoted vision description, and the key takeaways.
 
 **Presentations:**
 ```bash
@@ -266,5 +271,14 @@ output_outlook/
 ### Model selection
 
 Pipelines use the newest Claude Sonnet your endpoint lists for vision work, and the newest Haiku for CI summaries. The lookup runs once per process on the first API call, so no model IDs need updating when a new version ships. Override with the `VISION_MODEL` or `SUMMARY_MODEL` environment variable. If the endpoint's model list can't be read, a warning is printed and built-in fallback IDs are used. The model actually used is written to each output file's `vision_model:` frontmatter field.
+
+## Tests
+
+```bash
+pip install -r requirements.txt
+python -m pytest tests
+```
+
+The unit tests need no credentials, no network and no documents: PDFs and images are generated inside the tests, and the model is replaced by a fake client. `tests/conftest.py` fixes the model name so that it is never looked up from the endpoint. A few older tests skip themselves when the sample PDF they use (`test_poster/160.pdf`) is not present.
 
 > **Note**: `paper_pipeline.py` and `ci_pipeline.py` do not yet have dedicated README files — see inline `--help` for their CLI options.

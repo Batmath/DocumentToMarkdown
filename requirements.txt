@@ -31,6 +31,12 @@ Pillow>=10.0.0
 # Vision LLM integration (required by all pipelines)
 anthropic>=0.18.0
 
+# Crossref lookups (crossref_meta.py)
+requests>=2.28.0
+
+# Running the unit tests in tests/ (not needed to run the pipelines):  python -m pytest tests
+pytest>=7.0.0
+
 # Optional: Advanced NLP for better section parsing
 # spacy>=3.7.0
 # transformers>=4.35.0

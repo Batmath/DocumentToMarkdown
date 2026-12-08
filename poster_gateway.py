@@ -1,6 +1,6 @@
 """Poster-only adapter for a gateway that exposes models at ``/model/{model}``.
 
-The gateway's host name is not written here: it is read from POSTER_API_HOST, and the route is only available where that is set.
+No host name is written here. The route is used only when POSTER_API_ROUTING=model, and it talks to the host of ANTHROPIC_BASE_URL.
 
 Importing this module does not load credentials, httpx, or the Anthropic SDK.
 The caller must choose this client with ``uses_model_route()``; all other routes
@@ -41,52 +41,29 @@ _RESERVED_HEADERS = frozenset({
 })
 
 
-def _allowed_host(*, required: bool = False):
-    """The one host the model route may talk to, from POSTER_API_HOST (a bare DNS name, lower-cased); None when it is not set.
-
-    The host is deliberately not written in the source: the route is only available where it is configured.
-    With required=True an unset or malformed value is an error that says what to set."""
-    raw = os.environ.get("POSTER_API_HOST", "").strip()
-    if not raw:
-        if required:
-            raise ValueError("Model route requires POSTER_API_HOST, the host name of the route (for example api.example.org).")
-        return None
-    host = raw.lower().rstrip(".")
-    if not _HOST_RE.fullmatch(host) or host.replace(".", "").isdigit():
-        raise ValueError("POSTER_API_HOST must be a plain host name: no scheme, port, path, credentials or spaces.")
-    return host
-
-
 def uses_model_route() -> bool:
-    """Select the model route only when POSTER_API_ROUTING says so, or, in auto mode, when ANTHROPIC_BASE_URL points at the
-    configured host. Without POSTER_API_HOST, auto mode never selects it; never discover models."""
+    """True only when POSTER_API_ROUTING=model. Any other value (the default 'auto', or 'anthropic') leaves the poster pipeline on the shared
+    client, so a missing setting can never move it to another server. Models are never discovered."""
     routing = os.environ.get("POSTER_API_ROUTING", "auto")
     if routing not in {"auto", "model", "anthropic"}:
         raise ValueError("POSTER_API_ROUTING must be auto, model, or anthropic.")
-    if routing != "auto":
-        return routing == "model"
-    host = _allowed_host()
-    if host is None:
-        return False
-    try:
-        return urlsplit(os.environ.get("ANTHROPIC_BASE_URL", "")).hostname == host
-    except ValueError:
-        # Non-model configuration remains wholly delegated to auth.
-        return False
+    return routing == "model"
 
 
 def _validate_base_url(value: str) -> str:
-    error = "Model route requires HTTPS on the configured host (POSTER_API_HOST) with no unsafe base path."
-    host = _allowed_host(required=True)
+    """The base URL of the route, from ANTHROPIC_BASE_URL: HTTPS, a plain host name (no IP address), the default port, no credentials,
+    query or fragment, and a path that is empty or /model. Returns https://<host>/model."""
+    error = "Model route requires ANTHROPIC_BASE_URL to be https://<host> or https://<host>/model, with no credentials, query or unsafe path."
     if (not isinstance(value, str) or not value or len(value) > 2048
             or any(ord(c) <= 32 or ord(c) >= 127 for c in value)
             or any(c in value for c in ("?", "#", "%", "\\"))):
         raise ValueError(error)
     try:
         parsed = urlsplit(value)
+        host = parsed.hostname or ""
         valid = (
             parsed.scheme == "https"
-            and parsed.hostname == host
+            and bool(_HOST_RE.fullmatch(host)) and not host.replace(".", "").isdigit()
             and parsed.netloc.lower() in {host, host + ":443"}
             and parsed.port in {None, 443}
             and parsed.username is None and parsed.password is None

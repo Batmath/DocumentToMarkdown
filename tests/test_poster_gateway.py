@@ -6,6 +6,7 @@ Run: python -m pytest tests/test_poster_gateway.py -v
 """
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -16,7 +17,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 import poster_gateway as G  # noqa: E402
 
-# The module holds no host name: it reads the allowed host from POSTER_API_HOST. The tests use an invented one.
+# The module holds no host name: the route talks to the host of ANTHROPIC_BASE_URL. The tests use an invented one.
 HOST = "gateway.example.invalid"
 
 
@@ -24,92 +25,58 @@ HOST = "gateway.example.invalid"
 def clean_environment(monkeypatch):
     for name in ("POSTER_API_ROUTING", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "POSTER_API_KEY_HEADER", "VISION_MODEL", "POSTER_API_TIMEOUT_SECONDS"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("POSTER_API_HOST", HOST)
 
 
-class TestConfiguredHost:
-    def test_the_host_is_read_from_the_environment(self):
-        assert G._allowed_host() == HOST
-
-    def test_it_is_lower_cased_and_a_trailing_dot_is_dropped(self, monkeypatch):
-        monkeypatch.setenv("POSTER_API_HOST", "Gateway.Example.Invalid.")
-        assert G._allowed_host() == HOST
-
-    def test_not_set_means_no_host(self, monkeypatch):
-        monkeypatch.delenv("POSTER_API_HOST")
-        assert G._allowed_host() is None
-
-    def test_not_set_is_an_error_that_says_what_to_set_when_it_is_required(self, monkeypatch):
-        monkeypatch.delenv("POSTER_API_HOST")
-        with pytest.raises(ValueError, match="POSTER_API_HOST"):
-            G._allowed_host(required=True)
-
-    @pytest.mark.parametrize("value", ["https://gateway.example.invalid", "gateway.example.invalid:443", "gateway.example.invalid/model", "user@gateway.example.invalid",
-                                       "gateway example.invalid", "-gateway.example.invalid", "gateway..example.invalid", "localhost", "192.168.0.1", "1.2.3.4", "a" * 300 + ".invalid", "gateway.example.invalid?x"])
-    def test_something_that_is_not_a_plain_host_name_is_refused(self, monkeypatch, value):
-        monkeypatch.setenv("POSTER_API_HOST", value)
-        with pytest.raises(ValueError):
-            G._allowed_host()
-
+class TestNoHostInSource:
     def test_the_module_source_names_no_host(self):
-        # the host comes from the environment, so the source must contain no host name of its own (checked by shape, not by naming one)
-        import re
+        # the host comes from ANTHROPIC_BASE_URL, so the source must contain no host name of its own (checked by shape, not by naming one)
         source = Path(G.__file__).read_text(encoding="utf-8")
         hosts = re.findall(r"(?<![\w.@/-])(?:[a-z0-9-]+\.){2,}(?:com|net|org|io|dev|de|eu|cloud)\b", source, flags=re.I)
         real = [h for h in hosts if not h.lower().endswith(("example.org", "example.com", "example.net", ".invalid"))]
         assert real == [], f"host names written in the source: {real}"
-        assert "api.example.org" in source        # the only host-shaped text is the documented example in an error message
+
+    def test_the_old_host_variable_is_gone(self):
+        assert "POSTER_API_HOST" not in Path(G.__file__).read_text(encoding="utf-8")
 
 
 class TestRouting:
-    def test_auto_chooses_the_model_route_only_for_its_host(self, monkeypatch):
-        monkeypatch.setenv("ANTHROPIC_BASE_URL", f"https://{HOST}/model")
-        assert G.uses_model_route() is True
-
-    def test_auto_leaves_any_other_host_alone(self, monkeypatch):
-        monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://api.example.invalid/v1")
+    @pytest.mark.parametrize("base_url", [f"https://{HOST}/model", f"https://{HOST}", "https://api.example.invalid/v1", "", "http://[::1"])
+    def test_by_default_the_shared_client_is_used_whatever_the_url_is(self, monkeypatch, base_url):
+        # a URL, even one of the right shape, never moves the pipeline to the model route by itself
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", base_url)
         assert G.uses_model_route() is False
 
-    def test_auto_with_no_url_leaves_it_alone(self):
+    def test_no_setting_at_all_uses_the_shared_client(self):
         assert G.uses_model_route() is False
 
-    def test_auto_never_chooses_the_model_route_when_no_host_is_configured(self, monkeypatch):
-        monkeypatch.delenv("POSTER_API_HOST")
-        monkeypatch.setenv("ANTHROPIC_BASE_URL", f"https://{HOST}/model")
-        assert G.uses_model_route() is False
-
-    def test_a_host_set_in_a_different_case_still_matches(self, monkeypatch):
-        monkeypatch.setenv("POSTER_API_HOST", HOST.upper())
-        monkeypatch.setenv("ANTHROPIC_BASE_URL", f"https://{HOST}/model")
-        assert G.uses_model_route() is True
-
-    def test_auto_does_not_throw_on_a_url_that_cannot_be_parsed(self, monkeypatch):
-        monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://[::1")
-        assert G.uses_model_route() is False
-
-    def test_a_host_that_only_looks_like_it_is_not_accepted(self, monkeypatch):
-        monkeypatch.setenv("ANTHROPIC_BASE_URL", f"https://{HOST}.attacker.invalid/model")
-        assert G.uses_model_route() is False
-
-    def test_a_forced_model_route(self, monkeypatch):
+    def test_the_model_route_needs_to_be_asked_for(self, monkeypatch):
         monkeypatch.setenv("POSTER_API_ROUTING", "model")
         assert G.uses_model_route() is True
 
-    def test_a_forced_model_route_still_needs_a_configured_host_to_build_its_url(self, monkeypatch):
-        monkeypatch.delenv("POSTER_API_HOST")
-        monkeypatch.setenv("POSTER_API_ROUTING", "model")
-        with pytest.raises(ValueError, match="POSTER_API_HOST"):
-            G._validate_base_url("https://gateway.example.invalid/model")
+    def test_auto_means_the_shared_client(self, monkeypatch):
+        monkeypatch.setenv("POSTER_API_ROUTING", "auto")
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", f"https://{HOST}/model")
+        assert G.uses_model_route() is False
 
-    def test_a_forced_anthropic_route(self, monkeypatch):
+    def test_anthropic_means_the_shared_client(self, monkeypatch):
         monkeypatch.setenv("POSTER_API_ROUTING", "anthropic")
         monkeypatch.setenv("ANTHROPIC_BASE_URL", f"https://{HOST}/model")
         assert G.uses_model_route() is False
 
-    def test_an_unknown_routing_value_is_refused(self, monkeypatch):
-        monkeypatch.setenv("POSTER_API_ROUTING", "elsewhere")
+    @pytest.mark.parametrize("value", ["elsewhere", "MODEL", "Model", "true", "1", " model"])
+    def test_an_unknown_routing_value_is_refused(self, monkeypatch, value):
+        monkeypatch.setenv("POSTER_API_ROUTING", value)
         with pytest.raises(ValueError):
             G.uses_model_route()
+
+    def test_the_model_route_takes_its_host_from_the_url_it_is_given(self, monkeypatch):
+        monkeypatch.setenv("POSTER_API_ROUTING", "model")
+        assert G._validate_base_url(f"https://{HOST}") == f"https://{HOST}/model"
+        assert G._validate_base_url("https://other.example.invalid/model/") == "https://other.example.invalid/model"
+
+    def test_a_missing_url_is_refused_with_a_message_that_says_what_to_set(self):
+        with pytest.raises(ValueError, match="ANTHROPIC_BASE_URL"):
+            G._validate_base_url("")
 
 
 class TestBaseUrl:
@@ -128,7 +95,7 @@ class TestBaseUrl:
         f"https://{HOST}/mod%65l",                    # percent-encoding
         f"https://{HOST}\\model",                     # backslash
         f"https://{HOST}/model with space",           # whitespace
-        "https://other.example.invalid/model", "", None, 123, "https://" + HOST + "/" + "a" * 3000,
+        "", None, 123, "https://" + HOST + "/" + "a" * 3000,
     ])
     def test_refused_forms(self, url):
         with pytest.raises(ValueError):
@@ -226,20 +193,29 @@ class TestConfigurationFromEnvironment:
             G._configuration_from_environment()
 
 
-class TestHostEdgeCases:
-    def test_a_very_long_host_name_is_refused(self, monkeypatch):
-        # five 60-character labels are 304 characters: each label is allowed, the whole name is not
-        monkeypatch.setenv("POSTER_API_HOST", ".".join(["a" * 60] * 5))
+class TestHostOfTheUrl:
+    @pytest.mark.parametrize("url", [
+        "https://localhost/model", "https://192.168.0.1/model", "https://1.2.3.4", "https://[::1]/model",      # no single-label names, no IP addresses
+        "https://-gateway.example.invalid/model", "https://gateway..example.invalid/model", "https://gateway_name.example.invalid/model",
+        "https://" + ".".join(["a" * 60] * 5) + "/model",                                                      # the whole name is too long
+    ])
+    def test_a_host_that_is_not_a_plain_dns_name_is_refused(self, url):
         with pytest.raises(ValueError):
-            G._allowed_host()
+            G._validate_base_url(url)
 
-    def test_a_long_but_allowed_host_name_is_accepted(self, monkeypatch):
-        monkeypatch.setenv("POSTER_API_HOST", ".".join(["a" * 60] * 4))
-        assert len(G._allowed_host()) == 243
+    def test_a_long_but_allowed_host_name_is_accepted(self):
+        host = ".".join(["a" * 60] * 4)
+        assert G._validate_base_url(f"https://{host}/model") == f"https://{host}/model"
 
-    @pytest.mark.parametrize("base_url", ["file:///model", "/model", "model", "https:///model", "mailto:someone"])
-    def test_a_url_with_no_host_is_not_the_model_route_even_when_no_host_is_configured(self, monkeypatch, base_url):
-        # with no configured host the comparison must be skipped altogether, not made against an empty name
-        monkeypatch.delenv("POSTER_API_HOST")
-        monkeypatch.setenv("ANTHROPIC_BASE_URL", base_url)
-        assert G.uses_model_route() is False
+    def test_the_host_is_lower_cased(self):
+        assert G._validate_base_url("https://Gateway.Example.Invalid/Model".replace("/Model", "/model")) == f"https://{HOST}/model"
+
+    @pytest.mark.parametrize("url", [f"https://{HOST}.", "https://gateway.example.invalid.:443/model"])
+    def test_a_trailing_dot_is_not_accepted(self, url):
+        with pytest.raises(ValueError):
+            G._validate_base_url(url)
+
+    @pytest.mark.parametrize("url", [f"https://{HOST}@other.example.invalid/model", f"https://other.example.invalid@{HOST}/model"])
+    def test_a_host_hidden_behind_credentials_is_refused(self, url):
+        with pytest.raises(ValueError):
+            G._validate_base_url(url)

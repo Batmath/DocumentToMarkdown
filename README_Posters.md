@@ -72,19 +72,18 @@ See [setup.md](setup.md) for complete installation instructions.
 - Tesseract OCR installed and accessible
 - `TESSDATA_PREFIX` configured (auto-detected in conda environments)
 
-**Optional: a gateway that serves models at `/model/{model}`.** By default the poster pipeline uses the same client as the other pipelines. If your endpoint is a gateway of that kind, `poster_gateway.py` can talk to it directly. The host name is not in the code; it is read from the environment:
+**Optional: a gateway that serves models at `/model/{model}`.** By default the poster pipeline uses the same client as the other pipelines. If your endpoint is a gateway of that kind, `poster_gateway.py` can talk to it directly. Nothing about the gateway is written in the code: it is chosen with one setting and uses the host of `ANTHROPIC_BASE_URL`.
 
 | Variable | Meaning |
 |----------|---------|
-| `POSTER_API_HOST` | The gateway's host name only, for example `gateway.example.org` (no scheme, port or path). Without it the route is never chosen automatically. |
-| `ANTHROPIC_BASE_URL` | In the default `auto` mode the route is used when this URL's host equals `POSTER_API_HOST`. |
+| `POSTER_API_ROUTING` | `model` to use the gateway. Any other value (`auto`, the default, or `anthropic`) uses the shared client, as the other pipelines do. |
+| `ANTHROPIC_BASE_URL` | The gateway's address: `https://<host>` or `https://<host>/model`. It must be HTTPS, a plain host name (not an IP address), the default port, with no credentials, query or fragment. |
 | `ANTHROPIC_API_KEY` | The key, sent in the header below. It is read from the environment and never stored. |
 | `VISION_MODEL` | The model name (required on this route). |
 | `POSTER_API_KEY_HEADER` | Header that carries the key (default `x-api-key`). |
 | `POSTER_API_TIMEOUT_SECONDS` | Timeout, at most 600 (default 300). |
-| `POSTER_API_ROUTING` | `auto` (default), `model` to force the route (it still needs `POSTER_API_HOST`), or `anthropic` to never use it. |
 
-If `POSTER_API_HOST` is not set, nothing changes: the pipeline uses the shared client, as before.
+The route is never chosen by the URL alone: with `POSTER_API_ROUTING` unset, the pipeline uses the shared client whatever `ANTHROPIC_BASE_URL` says, so a missing setting cannot send your key to a different server.
 
 ---
 

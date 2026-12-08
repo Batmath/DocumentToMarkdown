@@ -64,6 +64,10 @@ class PosterPipeline:
     RAG_MAX_TOKENS_STEPS = (4096, 8192)
     # Structure (title, authors, affiliation, sections): output budgets to try in turn when the reply is cut off.
     STRUCTURE_MAX_TOKENS_STEPS = (2048, 4096, 8192)
+    # Detailed analysis of one figure: output budgets to try in turn when the reply is cut off. A figure with many panels needs
+    # more than 2048 tokens for the eight points the prompt asks for.
+    DETAILED_ANALYSIS_MAX_TOKENS_STEPS = (2048, 4096, 8192)
+    TRUNCATION_NOTE = "[The model's analysis of this figure was cut off by its output limit; the description above is incomplete.]"
     # Figure detection: output budgets to try in turn when the reply is cut off.
     FIGURE_DETECTION_MAX_TOKENS_STEPS = (8192, 16384)
 
@@ -1114,29 +1118,39 @@ Be specific and quantitative where possible."""
 
             logger.info(f"  Detailed analysis of Figure {fig_num}...")
 
-            message = client.messages.create(
-                model=self.VISION_MODEL,
-                max_tokens=2048,
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": media_type,
-                                "data": img_base64,
+            # A reply that stops at the output limit is incomplete. It is asked for again with a larger limit, and if it is still
+            # cut off at the last one the text is kept but says so, so a description that ends mid-sentence is never presented as complete.
+            message = None
+            for max_tokens in self.DETAILED_ANALYSIS_MAX_TOKENS_STEPS:
+                message = client.messages.create(
+                    model=self.VISION_MODEL,
+                    max_tokens=max_tokens,
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": img_base64,
+                                },
                             },
-                        },
-                        {
-                            "type": "text",
-                            "text": prompt
-                        }
-                    ],
-                }]
-            )
+                            {
+                                "type": "text",
+                                "text": prompt
+                            }
+                        ],
+                    }]
+                )
+                if getattr(message, "stop_reason", None) != "max_tokens":
+                    break
+                logger.warning(f"⚠ Detailed analysis of Figure {fig_num} hit the {max_tokens}-token limit")
 
             detailed_analysis = first_text(message)
+            if getattr(message, "stop_reason", None) == "max_tokens":
+                detailed_analysis = detailed_analysis.rstrip() + "\n\n" + self.TRUNCATION_NOTE
+                figure['detailed_analysis_truncated'] = True
             figure['detailed_analysis'] = detailed_analysis
             logger.info(f"    ✓ Added detailed analysis ({len(detailed_analysis)} chars)")
 

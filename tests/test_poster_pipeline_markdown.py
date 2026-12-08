@@ -370,3 +370,65 @@ class TestQualityGate:
         text = f"# {TITLE}\n\n" + "Readable invented text about cells and compounds. " * 200
         pp = PosterPipeline(str(tmp_path / "in"), None, str(tmp_path / "out"), keep_below_threshold=True)
         assert pp.calculate_quality_score(text, [], {}, "native_vision_enhanced")["overall"] >= 5.5
+
+
+# ── a figure's detailed analysis that hits the output limit ───────────────────────────────────────
+def _reply(text, stop="end_turn"):
+    return SimpleNamespace(stop_reason=stop, content=[SimpleNamespace(type="text", text=text)])
+
+
+class _Scripted:
+    """A model that answers each call from a list and records the output limit it was given."""
+
+    def __init__(self, replies):
+        self.replies, self.limits = list(replies), []
+        self.messages = SimpleNamespace(create=self.create)
+
+    def create(self, **kw):
+        self.limits.append(kw["max_tokens"])
+        return self.replies.pop(0)
+
+
+def _analyse(pipeline, replies):
+    client = _Scripted(replies)
+    pipeline._client = client
+    fig = pipeline.enhance_figure_with_detailed_analysis(("eA==", "image/jpeg"), figure("3"))
+    return fig, client
+
+
+class TestDetailedAnalysisCutOff:
+    def test_a_complete_reply_is_used_as_it_is_with_one_call(self, pipeline):
+        fig, client = _analyse(pipeline, [_reply("A complete analysis.")])
+        assert fig["detailed_analysis"] == "A complete analysis." and client.limits == [2048]
+        assert "detailed_analysis_truncated" not in fig
+
+    def test_a_cut_off_reply_is_asked_for_again_with_a_larger_limit(self, pipeline):
+        fig, client = _analyse(pipeline, [_reply("Half of an anal", "max_tokens"), _reply("The whole analysis.")])
+        assert client.limits == [2048, 4096]
+        assert fig["detailed_analysis"] == "The whole analysis." and "detailed_analysis_truncated" not in fig
+
+    def test_it_goes_to_the_largest_limit_before_giving_up(self, pipeline):
+        fig, client = _analyse(pipeline, [_reply("a", "max_tokens"), _reply("ab", "max_tokens"), _reply("The whole analysis.")])
+        assert client.limits == [2048, 4096, 8192] and fig["detailed_analysis"] == "The whole analysis."
+
+    def test_still_cut_off_at_the_last_limit_keeps_the_text_and_says_so(self, pipeline):
+        fig, client = _analyse(pipeline, [_reply("one", "max_tokens"), _reply("two", "max_tokens"), _reply("three cut here", "max_tokens")])
+        assert client.limits == [2048, 4096, 8192]
+        assert fig["detailed_analysis"].startswith("three cut here") and fig["detailed_analysis"].endswith(PosterPipeline.TRUNCATION_NOTE)
+        assert fig["detailed_analysis_truncated"] is True
+
+    def test_the_note_is_in_the_markdown_so_a_reader_sees_the_cut(self, pipeline):
+        fig, _ = _analyse(pipeline, [_reply("one", "max_tokens"), _reply("two", "max_tokens"), _reply("a list that ends in the middle: - 0", "max_tokens")])
+        md = markdown(pipeline, TEXT_WITH_CAPTIONS, [fig])
+        block = [l for l in md.split("\n") if l.startswith(">")]
+        assert any("ends in the middle: - 0" in l for l in block)
+        assert any(PosterPipeline.TRUNCATION_NOTE in l for l in block)
+
+    def test_a_complete_analysis_has_no_note_in_the_markdown(self, pipeline):
+        fig, _ = _analyse(pipeline, [_reply("Everything is here.")])
+        assert PosterPipeline.TRUNCATION_NOTE not in markdown(pipeline, TEXT_WITH_CAPTIONS, [fig])
+
+    def test_a_failure_leaves_the_figure_without_an_analysis_and_does_not_raise(self, pipeline):
+        pipeline._client = SimpleNamespace(messages=SimpleNamespace(create=lambda **kw: (_ for _ in ()).throw(RuntimeError("503"))))
+        fig = pipeline.enhance_figure_with_detailed_analysis(("eA==", "image/jpeg"), figure("3"))
+        assert "detailed_analysis" not in fig

@@ -16,7 +16,7 @@ import re
 import json
 import base64
 from pathlib import Path
-from typing import List, Dict, Tuple, Optional, Any
+from typing import List, Dict, Tuple, Optional, Any, Set
 from io import BytesIO
 import logging
 from datetime import datetime
@@ -29,8 +29,10 @@ logger = logging.getLogger(__name__)
 
 # Load credentials and shared auth
 from pipeline_security import validate_path, validate_output_path, check_excel_safe, sanitize_filename
-from auth import get_anthropic_client as _get_shared_client, LazyModel
+from auth import get_anthropic_client as _get_shared_client
 from anthropic_helpers import first_text
+from poster_figure_labels import parse_analysis_label, parse_analysis_labels, unit_label
+from poster_gateway import PosterModel, get_model_route_client, uses_model_route
 
 
 class PosterPipeline:
@@ -40,7 +42,7 @@ class PosterPipeline:
     """
 
     # Class-level constants
-    VISION_MODEL = LazyModel("sonnet", "VISION_MODEL")
+    VISION_MODEL = PosterModel("sonnet", "VISION_MODEL")
     MAX_PARALLEL_FIGURE_WORKERS = 5
     MIN_TEXT_LENGTH_THRESHOLD = 100
     MIN_SECTION_LENGTH = 50
@@ -56,6 +58,14 @@ class PosterPipeline:
     DEFAULT_VISION_DPI = 300  # Optimized: 300 DPI sufficient after resize to 2048px
     STRUCTURE_VISION_DPI = 300
     DEFAULT_OCR_DPI = 200
+    # Text rewrite: how much of the base text it is shown, and the output budgets to try in turn.
+    RAG_REFERENCE_CHARS = 16000
+    TITLE_SEARCH_LINES = 12          # the title is looked for, to be removed from the text, among the first lines of the text
+    RAG_MAX_TOKENS_STEPS = (4096, 8192)
+    # Structure (title, authors, affiliation, sections): output budgets to try in turn when the reply is cut off.
+    STRUCTURE_MAX_TOKENS_STEPS = (2048, 4096, 8192)
+    # Figure detection: output budgets to try in turn when the reply is cut off.
+    FIGURE_DETECTION_MAX_TOKENS_STEPS = (8192, 16384)
 
     NAMING_SCHEMES = {
         'default': 'poster_{poster_num}',
@@ -82,7 +92,10 @@ class PosterPipeline:
 
     def __init__(self, sharepoint_folder: str, metadata_excel: str = None, output_dir: str = "output",
                  recursive: bool = False, naming: str = 'default', conference: str = None, year: str = None,
-                 sheet: str = None, column_overrides: dict = None):
+                 sheet: str = None, column_overrides: dict = None, keep_below_threshold: bool = False):
+        # By default a poster scoring below the quality threshold is not written. With keep_below_threshold it is
+        # written anyway, and its header says that the pipeline scored it low.
+        self.keep_below_threshold = keep_below_threshold
         self.sharepoint_folder = Path(sharepoint_folder)
         self.metadata_excel = Path(metadata_excel) if metadata_excel else None
         self.output_dir = Path(output_dir)
@@ -418,11 +431,39 @@ class PosterPipeline:
 
         return True
 
+    # Pixels (in millions) to aim for when a page is too large to render at the requested DPI.
+    FALLBACK_RENDER_MEGAPIXELS = 250
+
+    @classmethod
+    def _fallback_render_dpi(cls, pdf_path: Path, page_num: int, dpi: int) -> Optional[int]:
+        """A lower DPI that gives about FALLBACK_RENDER_MEGAPIXELS for this page, or None when it is not lower."""
+        try:
+            import fitz
+            with fitz.open(str(pdf_path)) as doc:
+                rect = doc[page_num].rect
+            area_inches = (rect.width / 72) * (rect.height / 72)
+            if area_inches <= 0:
+                return None
+            lowered = int((cls.FALLBACK_RENDER_MEGAPIXELS * 1_000_000 / area_inches) ** 0.5)
+            return lowered if 50 <= lowered < dpi else None
+        except Exception:
+            return None
+
     def convert_pdf_to_image(self, pdf_path: Path, dpi: int = 300, page_num: int = 0):
         """Convert a single PDF page to high-resolution image for Vision API."""
         import pdf_utils
         images = pdf_utils.render_pages(pdf_path, page_indices=[page_num], dpi=dpi)
         img = images.get(page_num)
+        if img is None:
+            # A very large poster page (for example 96 x 48 inches) is too large for the renderer at this DPI
+            # ("Overly large image"). The image is shrunk to a few thousand pixels before any model sees it, so
+            # rendering again at a DPI that gives about 250 megapixels loses nothing that is used.
+            lowered = self._fallback_render_dpi(pdf_path, page_num, dpi)
+            if lowered:
+                logger.warning(f"⚠ Page {page_num + 1} did not render at {dpi} DPI; retrying at {lowered} DPI")
+                images = pdf_utils.render_pages(pdf_path, page_indices=[page_num], dpi=lowered)
+                img = images.get(page_num)
+                dpi = lowered
         if img is None:
             logger.error(f"Failed to render page {page_num}")
             return None
@@ -558,7 +599,7 @@ class PosterPipeline:
 
 REFERENCE TEXT (RAG Context - use as guide but verify against image):
 ---
-{reference_text[:8000]}
+{reference_text[:self.RAG_REFERENCE_CHARS]}
 ---
 
 Your task:
@@ -581,27 +622,39 @@ Output ONLY the corrected, clean text in proper reading order. No commentary or 
             # Call Vision API with RAG (using extracted text as retrieval context)
             logger.info(f"🔍 Running MANDATORY Vision AI RAG enhancement (using {len(reference_text)} chars {original_method} text as context)...")
 
-            message = client.messages.create(
-                model=self.VISION_MODEL,
-                max_tokens=4096,
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": media_type,
-                                "data": img_base64,
+            # A rewrite that stops at the token limit ends mid-poster. Keeping it would replace
+            # the complete base text with a truncated one (the poster's last captions vanish and
+            # the scorer reports their figures as unmatched), so retry with more room and, failing
+            # that, keep the base text instead.
+            message = None
+            for max_tokens in self.RAG_MAX_TOKENS_STEPS:
+                message = client.messages.create(
+                    model=self.VISION_MODEL,
+                    max_tokens=max_tokens,
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": img_base64,
+                                },
                             },
-                        },
-                        {
-                            "type": "text",
-                            "text": prompt
-                        }
-                    ],
-                }]
-            )
+                            {
+                                "type": "text",
+                                "text": prompt
+                            }
+                        ],
+                    }]
+                )
+                if getattr(message, "stop_reason", None) != "max_tokens":
+                    break
+                logger.warning(f"⚠ Vision AI text rewrite hit the {max_tokens}-token limit")
+            if getattr(message, "stop_reason", None) == "max_tokens":
+                logger.warning("⚠ Vision AI text rewrite stayed truncated - keeping the base text")
+                return None, "error"
 
             enhanced_text = first_text(message)
 
@@ -664,11 +717,11 @@ Output ONLY the corrected, clean text in proper reading order. No commentary or 
             return None, None
 
     def get_anthropic_client(self):
-        """Get configured Anthropic client instance (cached via shared auth module)."""
+        """Get the cached poster API client without changing shared auth defaults."""
         if self._client is not None:
             return self._client
         try:
-            self._client = _get_shared_client()
+            self._client = get_model_route_client() if uses_model_route() else _get_shared_client()
         except RuntimeError:
             logger.error("Cannot create Anthropic client - API credentials not found")
             return None
@@ -741,35 +794,44 @@ Be specific about section names as they appear on the poster (e.g., "BACKGROUND"
 
             logger.info("Analyzing poster structure with Vision AI...")
 
-            message = client.messages.create(
-                model=self.VISION_MODEL,
-                max_tokens=2048,
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": media_type,
-                                "data": img_base64,
+            # A reply cut off at the token limit is not valid JSON and used to be discarded whole, which left the
+            # header without its authors on most posters. Retry with a larger limit before giving up.
+            message = None
+            for max_tokens in self.STRUCTURE_MAX_TOKENS_STEPS:
+                message = client.messages.create(
+                    model=self.VISION_MODEL,
+                    max_tokens=max_tokens,
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": img_base64,
+                                },
                             },
-                        },
-                        {
-                            "type": "text",
-                            "text": prompt
-                        }
-                    ],
-                }]
-            )
+                            {
+                                "type": "text",
+                                "text": prompt
+                            }
+                        ],
+                    }]
+                )
+                if getattr(message, "stop_reason", None) != "max_tokens":
+                    break
+                logger.warning(f"⚠ Structure reply hit the {max_tokens}-token limit")
 
             response_text = first_text(message)
             structure = self.parse_json_response(response_text)
 
             if structure:
                 logger.info(f"✓ Extracted poster structure")
-                logger.info(f"  Title: {structure.get('title', 'N/A')[:60]}...")
-                logger.info(f"  Sections: {', '.join(structure.get('sections_present', []))}")
+                # A field the model leaves null ("title": null) is present with the value None, so .get(key, default)
+                # does not apply the default. These lines are only logging and must never cost the structure.
+                logger.info(f"  Title: {str(structure.get('title') or 'N/A')[:60]}...")
+                logger.info(f"  Sections: {', '.join(str(s) for s in (structure.get('sections_present') or []) if s)}")
             else:
                 logger.warning("Could not parse structure from Vision response")
                 structure = {}
@@ -881,7 +943,15 @@ For each distinct figure or chart panel, provide:
 4. Key findings or results illustrated
 5. Figure type (e.g., bar chart, line plot, scatter plot, heatmap, microscopy image, etc.)
 6. Any statistical significance markers or p-values
-7. Position/location on the poster (optional, if relevant)"""
+7. Position/location on the poster (optional, if relevant)
+
+Return ONE entry per labelled panel, retaining its parent figure number (e.g.,
+2A, 2C, 2D). Preserve nonconsecutive letters exactly; do not invent missing panels
+or hide several labelled panels behind one whole-parent entry such as "2".
+Workflow step numbers and logos are NOT figure numbers or panel labels. A scientific
+workflow diagram may be one graphic, but its numbered steps are not separate figures.
+Include unnumbered scientific graphics with figure_number "Unnumbered" and
+unnumbered true; never invent numbered figures for them. Exclude decorative logos."""
 
             if extracted_text:
                 # Use optimized context builder
@@ -923,27 +993,35 @@ IMPORTANT: For each figure, also extract its complete caption text (usually foun
             # Call Claude Vision API
             logger.info("Analyzing poster with Claude Vision API...")
 
-            message = client.messages.create(
-                model=self.VISION_MODEL,
-                max_tokens=8192,
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image",
-                            "source": {
-                                "type": "base64",
-                                "media_type": media_type,
-                                "data": img_base64,
+            # A reply cut off at the token limit loses the last figures of the list, which then
+            # look like figures nobody described. Retry with a larger budget before settling
+            # for the entries that survive the truncation.
+            message = None
+            for max_tokens in self.FIGURE_DETECTION_MAX_TOKENS_STEPS:
+                message = client.messages.create(
+                    model=self.VISION_MODEL,
+                    max_tokens=max_tokens,
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": media_type,
+                                    "data": img_base64,
+                                },
                             },
-                        },
-                        {
-                            "type": "text",
-                            "text": full_prompt
-                        }
-                    ],
-                }]
-            )
+                            {
+                                "type": "text",
+                                "text": full_prompt
+                            }
+                        ],
+                    }]
+                )
+                if message.stop_reason != "max_tokens":
+                    break
+                logger.warning(f"⚠ Figure analysis response hit the {max_tokens}-token limit")
 
             response_text = first_text(message)
             logger.info(f"✓ Received analysis from Claude")
@@ -1003,9 +1081,9 @@ IMPORTANT: For each figure, also extract its complete caption text (usually foun
                 if img_base64 is None:
                     return figure
 
-            fig_num = figure.get('figure_number', '?')
+            fig_num = figure.get('figure_number') or figure.get('number') or '?'
             fig_title = figure.get('title', '')
-            fig_type = figure.get('figure_type', '')
+            fig_type = figure.get('figure_type') or figure.get('type') or ''
 
             # Build focused prompt
             prompt = f"""Focus on Figure {fig_num} in this poster ({fig_type}: "{fig_title}").
@@ -1101,7 +1179,10 @@ Be specific and quantitative where possible."""
 
 IMPORTANT: Count ALL visible charts, graphs, plots, diagrams, images, or data visualizations.
 
-Even if they are small, even if they are part of a larger panel, count each one.
+Return one entry per labelled panel, keeping its parent figure number (2A, 2C,
+2D); preserve nonconsecutive letters and never combine panels into one parent.
+Workflow step numbers are not figure labels; logos are not scientific figures.
+Identify unnumbered scientific graphics as Unnumbered, without inventing numbers.
 
 How many distinct figures, charts, or graphs do you see? Please count carefully and then describe each one briefly.
 
@@ -1109,7 +1190,7 @@ Format your response as:
 FIGURE_COUNT: [number]
 
 Then for each figure:
-Figure [number]: [brief description]
+Figure [actual number and panel label, or Unnumbered]: [brief description]
 """
 
             response = client.messages.create(
@@ -1142,13 +1223,15 @@ Figure [number]: [brief description]
                 logger.info(f"Fallback detected {count} figures")
 
                 # Extract figure descriptions
-                figure_pattern = re.compile(r'Figure\s+(\d+):\s*([^\n]+)', re.IGNORECASE)
+                figure_pattern = re.compile(r'Figure\s+([^:\n]+):\s*([^\n]+)', re.IGNORECASE)
                 for match in figure_pattern.finditer(result_text):
-                    fig_num = match.group(1)
+                    fig_num = match.group(1).strip()
                     description = match.group(2).strip()
                     figures.append({
+                        'figure_number': fig_num,
                         'number': fig_num,
                         'description': description,
+                        'figure_type': 'Unknown',
                         'type': 'Unknown',
                         'key_findings': []
                     })
@@ -1563,304 +1646,6 @@ Be specific about section names as they appear on the poster (e.g., "BACKGROUND"
 
         return captions
 
-    def find_figure_positions(self, text: str, figures: List[Dict]) -> Dict[str, Dict]:
-        """Find positions where each figure is mentioned in text
-
-        Args:
-            text: Full extracted text
-            figures: List of figure dictionaries with 'figure_number' field
-
-        Returns:
-            Dictionary mapping figure_number to position info
-        """
-        positions = {}
-
-        for fig in figures:
-            fig_num = str(fig.get('figure_number', ''))
-            if not fig_num:
-                continue
-
-            # Try multiple patterns
-            patterns = [
-                rf'\bFig\.\s*{re.escape(fig_num)}\b',
-                rf'\bFigure\s+{re.escape(fig_num)}\b',
-                rf'\bFig\s+{re.escape(fig_num)}\b',
-            ]
-
-            best_match = None
-            for pattern in patterns:
-                match = re.search(pattern, text, re.IGNORECASE)
-                if match:
-                    if best_match is None or match.start() < best_match['position']:
-                        # Extract context (3 sentences before and after)
-                        context_start = max(0, match.start() - 200)
-                        context_end = min(len(text), match.end() + 200)
-                        context = text[context_start:context_end].strip()
-
-                        best_match = {
-                            'position': match.start(),
-                            'context': context,
-                            'match_text': match.group()
-                        }
-
-            if best_match:
-                positions[fig_num] = best_match
-
-        if positions:
-            logger.info(f"✓ Found {len(positions)} figure mentions in text")
-
-        return positions
-
-    def parse_poster_structure(self, text: str, vision_structure: Dict = None) -> Dict:
-        """Parse poster text into structured sections
-
-        Args:
-            text: Full extracted text
-            vision_structure: Optional structure info from Vision AI
-
-        Returns:
-            Dictionary with parsed sections
-        """
-        sections = {
-            'title': '',
-            'authors': '',
-            'institution': '',
-            'abstract': '',
-            'objective': '',
-            'results': '',
-            'conclusions': '',
-            'methods': ''
-        }
-
-        # Try Vision AI-assisted parsing first (more reliable)
-        if vision_structure and text:
-            logger.info("Using Vision AI-assisted section parsing...")
-            vision_sections = self.extract_sections_with_vision(text, vision_structure)
-            if vision_sections:
-                sections.update(vision_sections)
-                return sections
-            else:
-                logger.warning("Vision AI section extraction failed, falling back to regex")
-
-        # Fallback to regex-based extraction with enhanced pattern matching
-        text_upper = text.upper()
-        lines = text.split('\n')
-        if lines:
-            sections['title'] = lines[0].strip()
-
-        # Enhanced section detection with multiple pattern variations
-        # Abstract
-        if re.search(r'\b(ABSTRACT|SUMMARY)\b', text_upper):
-            sections['abstract'] = self.extract_section_enhanced(text, ['ABSTRACT', 'SUMMARY'])
-
-        # Objective/Background/Introduction
-        if re.search(r'\b(OBJECTIVE|BACKGROUND|INTRODUCTION|AIM|HYPOTHESIS)\b', text_upper):
-            sections['objective'] = self.extract_section_enhanced(text, ['OBJECTIVE', 'BACKGROUND', 'INTRODUCTION', 'AIM', 'HYPOTHESIS'])
-
-        # Results/Findings
-        if re.search(r'\b(RESULTS?|FINDINGS?|OBSERVATIONS?|DATA|OUTCOMES?)\b', text_upper):
-            sections['results'] = self.extract_section_enhanced(text, ['RESULTS', 'FINDINGS', 'OBSERVATIONS', 'DATA', 'OUTCOMES'])
-
-        # Conclusions/Discussion
-        if re.search(r'\b(CONCLUSIONS?|DISCUSSION|SUMMARY)\b', text_upper):
-            sections['conclusions'] = self.extract_section_enhanced(text, ['CONCLUSION', 'DISCUSSION', 'SUMMARY'])
-
-        # Methods - Enhanced with common variations
-        if re.search(r'\b(METHODS?|MATERIALS?|EXPERIMENTAL|PROCEDURES?|METHODOLOGY|STUDY DESIGN|APPROACH)\b', text_upper):
-            sections['methods'] = self.extract_section_enhanced(text, [
-                'METHOD', 'MATERIAL', 'EXPERIMENTAL', 'PROCEDURE',
-                'METHODOLOGY', 'STUDY DESIGN', 'APPROACH',
-                'MATERIALS AND METHODS', 'EXPERIMENTAL DESIGN',
-                'MATERIALS & METHODS'
-            ])
-
-        return sections
-
-    def extract_sections_with_vision(self, text: str, vision_structure: Dict) -> Dict:
-        """Use Vision AI to extract section content from text
-
-        More reliable than regex parsing, especially for posters with non-standard layouts
-
-        Args:
-            text: Full extracted text
-            vision_structure: Structure info from Vision AI (with title, authors, sections)
-
-        Returns:
-            Dictionary with extracted sections
-        """
-        try:
-            client = self.get_anthropic_client()
-
-            # Build prompt with section information from Vision AI
-            sections_list = vision_structure.get('sections', [])
-            if not sections_list:
-                return None
-
-            # Convert section dicts to strings (sections may be [{"name": "Title", ...}] format)
-            section_names = []
-            for section in sections_list:
-                if isinstance(section, dict):
-                    section_names.append(section.get('name', str(section)))
-                else:
-                    section_names.append(str(section))
-
-            prompt = f"""You are analyzing extracted text from a scientific poster. The poster has these sections: {', '.join(section_names)}
-
-Please extract the content for each section from the text below. Return ONLY a JSON object with these keys:
-- abstract: The abstract text (or empty string if not found - NOTE: abstracts are often not present on posters)
-- objective: The objective/background/introduction text (or empty string if not found)
-- methods: The methods/methodology text (or empty string if not found)
-- results: The results/findings text (or empty string if not found)
-- conclusions: The conclusions/discussion text (or empty string if not found)
-
-Guidelines:
-1. Extract the actual content, not section headers
-2. Include all text that belongs to each section
-3. If a section is not present, use empty string "" - this is normal for posters
-4. Abstracts are OPTIONAL on posters - the poster itself serves as the abstract
-5. Focus on extracting the core scientific content: methods, results, conclusions
-6. Preserve scientific terminology and numbers accurately
-7. Remove duplicate section headers if present
-
-Extracted text:
-{text[:15000]}
-"""
-
-            response = client.messages.create(
-                model=self.VISION_MODEL,
-                max_tokens=4096,
-                messages=[{"role": "user", "content": prompt}]
-            )
-
-            result_text = first_text(response).strip()
-
-            # Parse JSON response
-            import json
-            import re
-            # Extract JSON from response (handle markdown code blocks)
-            if '```json' in result_text:
-                result_text = result_text.split('```json')[1].split('```')[0].strip()
-            elif '```' in result_text:
-                result_text = result_text.split('```')[1].split('```')[0].strip()
-
-            # Attempt to fix common JSON issues before parsing
-            try:
-                sections = json.loads(result_text)
-            except json.JSONDecodeError as e:
-                logger.warning(f"JSON parse error: {e}. Attempting to fix...")
-                # Try to fix unterminated strings by finding the last valid closing brace
-                # Find the last complete JSON object
-                last_brace = result_text.rfind('}')
-                if last_brace > 0:
-                    # Try parsing up to the last closing brace
-                    truncated = result_text[:last_brace+1]
-                    try:
-                        sections = json.loads(truncated)
-                        logger.info("✓ Recovered JSON by truncating at last closing brace")
-                    except json.JSONDecodeError:
-                        # If that fails, give up and return None
-                        raise
-                else:
-                    raise
-
-            logger.info(f"✓ Vision AI extracted sections: {', '.join([k for k, v in sections.items() if v])}")
-            return sections
-
-        except json.JSONDecodeError as e:
-            logger.error(f"Error in Vision structure parsing: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"Vision AI section extraction failed: {e}")
-            return None
-
-    def extract_section(self, text: str, section_name: str) -> str:
-        """Extract text for a specific section
-
-        Filters out duplicate standalone section headers that are OCR artifacts
-        """
-        pattern = re.compile(f'{section_name}s?[:\n]+(.*?)(?=\n[A-Z]{{3,}}|\Z)', re.IGNORECASE | re.DOTALL)
-        match = pattern.search(text)
-        if match:
-            section_text = match.group(1).strip()
-
-            # Remove standalone section header lines (OCR artifacts)
-            # These are lines that are ONLY an all-caps section name, possibly with punctuation
-            section_text = self._filter_duplicate_headers(section_text)
-
-            return section_text
-        return ""
-
-    def extract_section_enhanced(self, text: str, section_names: List[str]) -> str:
-        """Extract text for a section using multiple possible header variations
-
-        Tries multiple patterns to match common section header variations
-        (e.g., "Methods", "Materials and Methods", "Methodology", etc.)
-
-        Args:
-            text: Full poster text
-            section_names: List of possible section header names to try
-
-        Returns:
-            Extracted section text or empty string
-        """
-        # Try each possible section name
-        for section_name in section_names:
-            # Build flexible pattern that matches various formats:
-            # - "METHODS:", "Methods:", "methods:"
-            # - "METHODS\n", "Methods\n"
-            # - "Materials and Methods:", etc.
-            pattern = re.compile(
-                f'\\b{re.escape(section_name)}s?[:\n]+(.{{20,}}?)(?=\n[A-Z]{{3,}}[:\n]|\Z)',
-                re.IGNORECASE | re.DOTALL
-            )
-            match = pattern.search(text)
-            if match:
-                section_text = match.group(1).strip()
-
-                # Ensure we have substantial content (not just noise)
-                if len(section_text) >= self.MIN_SECTION_LENGTH:
-                    # Remove duplicate headers
-                    section_text = self._filter_duplicate_headers(section_text)
-                    logger.debug(f"  Matched section header: '{section_name}' ({len(section_text)} chars)")
-                    return section_text
-
-        return ""
-
-    def _filter_duplicate_headers(self, text: str) -> str:
-        """Filter out standalone section header lines that are OCR duplicates
-
-        Removes lines that are just section names in ALL CAPS (e.g., "OBJECTIVE", "RESULTS")
-        These are OCR artifacts that duplicate the structural sections we add in markdown
-
-        Args:
-            text: Section text to filter
-
-        Returns:
-            Filtered text with duplicate headers removed
-        """
-        common_headers = [
-            'ABSTRACT', 'OBJECTIVE', 'OBJECTIVES', 'BACKGROUND', 'INTRODUCTION',
-            'METHODS', 'METHODOLOGY', 'MATERIALS AND METHODS',
-            'RESULTS', 'FINDINGS', 'DISCUSSION', 'CONCLUSIONS', 'CONCLUSION',
-            'REFERENCES', 'ACKNOWLEDGMENTS', 'ACKNOWLEDGEMENTS'
-        ]
-
-        lines = text.split('\n')
-        filtered_lines = []
-
-        for line in lines:
-            line_stripped = line.strip()
-            # Check if this line is ONLY a section header (all caps, possibly with colon)
-            line_upper = line_stripped.rstrip(':').rstrip('.').strip()
-
-            # Skip if it's a standalone section header
-            if line_upper in common_headers and len(line_stripped) < 30:
-                continue  # Skip this duplicate header line
-
-            filtered_lines.append(line)
-
-        return '\n'.join(filtered_lines)
-
     def log_quality(self, poster_num: str, quality_scores: Dict, saved: bool, filename: str = ""):
         """Log quality information to quality log file with timestamp
 
@@ -1879,6 +1664,514 @@ Extracted text:
         with open(self.quality_log_path, 'a', encoding='utf-8') as f:
             f.write(log_entry)
 
+    # ── Figure and sub-figure counting (figure-caption consistency check) ─────
+    # A poster caption names a figure once ("Figure 2.") and lists its panels
+    # inside the caption, whereas the vision analysis returns one entry per
+    # figure *or panel* ("1", "2A", "2B", ...). Both sides are therefore counted
+    # per sub-figure, however the poster presents its panels: a Figure 2 whose
+    # caption lists panels A-D is four things to describe.
+    #
+    # Ambiguous text must not invent panels. Related explicit markers count even
+    # when letters are nonconsecutive; "(A) (C) (E)" does not imply B or D.
+    # Sample sizes, H&E and an incidental lone bracketed letter are not panels.
+
+    # A list of panel letters: "A", "A-D", "A, B", "A and B", "A, B, and C",
+    # "A to C"; the figure number may be repeated ("2A-2D"). Every letter stands
+    # alone, so words such as "Aim" or "ABC" are not panel lists. A dash makes a
+    # range only when it is tight ("A-D") or closes a bracket ("(A - D)"): in
+    # "Figure 3A - T cell" or "A-K-means" the dash separates a panel from its title.
+    # Every separator can be read in one way only, and whitespace runs are bounded,
+    # so that long or padded text cannot make the matching slow.
+    _PANEL_ITEM = r'(?:\d{1,2}[ \t]{0,3})?[A-Za-z](?![A-Za-z0-9])'
+    _PANEL_LIST = (
+        r'[A-Za-z](?![A-Za-z0-9])'
+        r'(?:[-–—]' + _PANEL_ITEM + r'(?![-–—][A-Za-z0-9])'
+        r'|[ \t]{1,3}[-–—][ \t]{1,3}' + _PANEL_ITEM + r'(?=[ \t]{0,3}[)\]])'
+        r'|[ \t]{0,3}(?:,[ \t]{0,3}(?:(?:and|to|through)\b[ \t]{0,3})?|(?:and|to|through)\b[ \t]{0,3})'
+        + _PANEL_ITEM + r')*')
+    # A figure has fewer panels than this; a wider "range" ("A-T cell") is not one.
+    _MAX_PANELS = 16
+    # "Figure 2", "Fig. 2", "Figs 2", "FIGURE 2" (not "Figure S2": supplementary). Text layers
+    # often separate the word from its number with a non-breaking or other Unicode space
+    # ("Figure\xa03."), so any horizontal space counts, but never a line break.
+    _FIGURE_NUMBER = r'(?<![A-Za-z0-9])fig(?:ures?|s)?\.?[^\S\r\n]{0,3}(\d{1,2})(?!\d)'
+    _PANEL_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+    # "Supplementary Figure 2", "Extended Data Fig. 1 (A-D)": not figures of the poster,
+    # nor are the panels listed after them. A supplementary caption on a line of its
+    # own also ends the caption above it.
+    _SUPPLEMENTARY_FIGURE_RE = re.compile(
+        r'\b(?:supplement(?:ary|al)?|suppl?\.?|extended[ \t]+data|online)[ \t]+'
+        r'fig(?:ures?|s)?\.?[ \t]{0,3}[A-Za-z]?\d{1,3}[A-Za-z]?'
+        r'(?:[ \t]{0,3}[(\[][ \t]{0,3}' + _PANEL_LIST + r'[ \t]{0,3}[)\]])?', re.IGNORECASE)
+    _SUPPLEMENTARY_CAPTION_RE = re.compile(
+        r'^[ \t>#*_•–-]*(?:supplement(?:ary|al)?|suppl?\.?|extended[ \t]+data|online)[ \t]+'
+        r'fig(?:ures?|s)?\.?[ \t]{0,3}[A-Za-z]?\d{1,3}[A-Za-z]?[^\n]*(?:\n(?![ \t]*(?:\n|#{1,6}[ \t]))[^\n]*)*',
+        re.IGNORECASE | re.MULTILINE)
+
+    # Start of a caption, or of its heading, at the beginning of a line or of a
+    # sentence, after optional markdown decoration: "### Figure 1. Title",
+    # "**Figure 1 | Title.**", "Fig. 2: ...", "FIGURE 3 - ...", "Figure 4 Title".
+    # A panel may be attached ("Figure 4A.") or bracketed ("Figure 4 (A-C)").
+    # References inside a sentence ("as shown in Figure 4.") are not captions.
+    _CAPTION_START_RE = re.compile(
+        r'(?:^|(?<=[.!?;:)\]]))[ \t>#*_•–-]*fig(?:ures?|s)?\.?[^\S\r\n]{0,3}(\d{1,2})(?!\d)'
+        r'(?:(?P<attached>' + _PANEL_LIST + r')'
+        r'|[^\S\r\n]{0,3}[(\[][ \t]{0,3}(?P<bracketed>' + _PANEL_LIST + r')[ \t]{0,3}[)\]]'
+        r'|[^\S\r\n]{0,3}(?:[.:|/–—)-]|\*|$)'
+        r'|[^\S\r\n]{1,3}(?=(?-i:[A-Z(\[])))',
+        re.IGNORECASE | re.MULTILINE)
+    # A caption ends at a blank line or a markdown heading.
+    _CAPTION_END_RE = re.compile(r'\n[ \t]*(?:\n|#{1,6}[ \t])')
+    _MAX_CAPTION_CHARS = 4000
+
+    # How a caption points at its own panels: "(A)", "[a]", "(A-D)", "(A, B)",
+    # "(A)-(C)"; "A)"; "Panel A", "panels B and C"; "A." or "A:" opening a line or
+    # sentence ("A. Foo B. Bar"); "a, Foo; b, Bar".
+    _BRACKETED_PANELS_RE = re.compile(
+        r'[(\[][ \t]{0,3}(' + _PANEL_LIST + r')[ \t]{0,3}[)\]]', re.IGNORECASE)
+    _BRACKETED_RANGE_RE = re.compile(
+        r'[(\[][ \t]{0,3}([A-Za-z])[ \t]{0,3}[)\]][ \t]{0,3}(?:[-–—]|to\b|through\b)[ \t]{0,3}'
+        r'[(\[][ \t]{0,3}([A-Za-z])[ \t]{0,3}[)\]]', re.IGNORECASE)
+    _PANEL_WORD_RE = re.compile(r'\b(?:sub-?)?panels?[ \t]{1,3}\(?(' + _PANEL_LIST + r')', re.IGNORECASE)
+    # Roman numerals written in brackets: "(i) (ii) (iii)", "(v) (vi)". A lowercase
+    # "(i)", "(v)" or "(x)" is the numeral, not panel I, V or X, once "(ii)", "(vi)"
+    # or "(xi)" shows the author is numbering that way.
+    _ROMAN_NUMERAL_RE = re.compile(r'[(\[][ \t]{0,3}((?:i{2,3}|iv|vi{1,3}|ix|xi{1,3}))[ \t]{0,3}[)\]]')
+    _ROMAN_LETTERS = {'i', 'v', 'x'}
+    _CLOSING_PAREN_PANEL_RE = re.compile(r'(?<![^\s;,])([A-Za-z])\)')
+    _CAPITAL_DOT_PANEL_RE = re.compile(
+        r'(?:^|(?<=[.;:!?)\]]))[ \t>*_]*([A-Z])[.:]\*{0,2}(?=[ \t])', re.MULTILINE)
+    _LETTER_COMMA_PANEL_RE = re.compile(
+        r'(?:^|(?<=[.;:!?]))[ \t>*_]*([A-Za-z])[,:](?=[ \t])', re.MULTILINE)
+    # A panel written with its own figure's number and a closing bracket: "3A) Text  3B) Text". The
+    # bracket is what separates a list of panels from a citation ("(Fig 3A, B)", "Fig. 3A.", "grade
+    # 2a-b"), and the number must be the one of the caption being read.
+    _OWN_NUMBER_PANEL_RE = re.compile(r'(?<![A-Za-z0-9.(])(\d{1,2})([A-Za-z])\)(?=[ \t])')
+
+    @classmethod
+    def _own_number_panels(cls, caption: str, number: int) -> Set[str]:
+        """Panels a caption lists as "<its own figure number><letter>)" (3A) ... 3B) ...); two or more."""
+        found = {m.group(2).upper() for m in cls._OWN_NUMBER_PANEL_RE.finditer(caption)
+                 if int(m.group(1)) == number}
+        return found if len(found) >= 2 else set()
+
+    # A line that opens with one panel letter: "A, Text", "**A.** Text", "(a) Text", "B) Text".
+    _PANEL_LINE_RE = re.compile(r'[ \t>*_]*\(?([A-Za-z])(?:[.,:)]|\*{1,2})(?=[ \t*]|$)')
+
+    @classmethod
+    def _panel_lines(cls, following: str) -> Set[str]:
+        """Panels listed on the lines that follow a caption's title.
+
+        Posters (and the vision rewrite of them) often put a figure's title in one paragraph and
+        list its panels line by line after a blank line: "## Figure 1. Title", then "A, Heatmap
+        of ...", "B, Survival of ...". The lines name panels when they run in order from A
+        without a gap (A, B, C ...), at least two of them, in one case; the run ends at the first
+        line that is not the next letter or at a heading.
+        """
+        letters: List[str] = []
+        upper: Optional[bool] = None
+        for line in following.split('\n'):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith('#'):
+                break
+            match = cls._PANEL_LINE_RE.match(line)
+            if not match:
+                if letters:
+                    continue          # a continuation of the previous panel's text
+                break
+            token = match.group(1)
+            if upper is None:
+                upper = token.isupper()
+            if token.isupper() != upper or ord(token.upper()) != ord('A') + len(letters):
+                break
+            letters.append(token.upper())
+            if len(letters) >= cls._MAX_PANELS:
+                break
+        return set(letters) if len(letters) >= 2 else set()
+
+    # A vision label is a figure number with an optional panel: "2", "Figure 2",
+    # "2A", "2.A", "2(A)", "2A-2D"; or, when separated from the number, "2 (A)",
+    # "2, panel A", "2: A". A separated letter only counts as a panel when it ends
+    # the label or is followed by punctuation, so "2: A heatmap" is the whole of
+    # figure 2. A panel whose figure is named elsewhere in the label ("Panel B of
+    # Figure 2") or a bare panel ("B") are read too. Anything else ("Table 1",
+    # "Methods schematic (unnumbered)", "Supplementary Figure 1") is not a numbered
+    # figure of the poster.
+    _LABEL_NUMBER_RE = re.compile(r'[\s*_`#]*(?:fig(?:ures?|s)?\.?[ \t]{0,3})?(\d{1,2})(?!\d)', re.IGNORECASE)
+    _LABEL_ATTACHED_PANEL_RE = re.compile(r'[.\-–—_/]?\(?(' + _PANEL_LIST + r')\)?', re.IGNORECASE)
+    _LABEL_SEPARATED_PANEL_RE = re.compile(
+        r'[ \t]{0,3}[.,:;\-–—_/]?[ \t]{0,3}\(?[ \t]{0,3}(?:(?:sub-?)?panels?[ \t]{0,3})?\(?[ \t]{0,3}('
+        + _PANEL_LIST + r')[ \t]{0,3}\)?(?=[ \t]{0,3}(?:$|[:;,.)\]–—(-]))', re.IGNORECASE)
+    _LABEL_FIGURE_RE = re.compile(_FIGURE_NUMBER, re.IGNORECASE)
+    _LABEL_BARE_PANEL_RE = re.compile(
+        r'[\s(\[]*(?:(?:sub-?)?panels?[ \t]{0,3})?(' + _PANEL_LIST + r')[\s)\].:]*$', re.IGNORECASE)
+    _NON_FIGURE_LABEL_RE = re.compile(r'^\W*(?:tab(?:le)?\b|suppl|extended\s+data|appendix|online)', re.IGNORECASE)
+    # After one panel, a label can explicitly name more panels ("1A/B", "2A; 2B").
+    # Compound labels cover the named panels, not an additional whole parent.
+    _MORE_PANELS_RE = re.compile(
+        r'[ \t]{0,3}\)?[ \t]{0,3}(?:[/&+;,\-–—‐‑‒−]|\band\b|\bor\b|\bto\b|\bthrough\b)[ \t]{0,3}'
+        r'(?:fig(?:ures?|s)?\.?[ \t]{0,3}|panels?[ \t]{0,3})?(?:\d{1,2}[ \t]{0,3})?[(\[]?[ \t]{0,3}[A-Za-z][)\]]?'
+        r'(?![A-Za-z0-9])', re.IGNORECASE)
+    # A number a label carries when none of the readings above applies: "Graph 4", "Panel 4".
+    _ANY_NUMBER_RE = re.compile(r'(?<![A-Za-z0-9])(\d{1,2})(?![A-Za-z0-9])')
+
+    @classmethod
+    def _expand_panel_list(cls, spec: str, figure_number: Optional[int] = None) -> Set[str]:
+        """Letters named by a panel list: "A-C" -> {A, B, C}, "a, c" -> {A, C}.
+
+        Letters whose case differs from the first one are ignored ("2B and a
+        heatmap"), everything after another figure's number is ignored ("2A, 3B"),
+        and so is a range too wide to be panels ("A-T cell")."""
+        letters: Set[str] = set()
+        first: Optional[str] = None
+        previous: Optional[str] = None
+        ranging = False
+        for token in re.findall(r'\d+|[A-Za-z]+|[-–—,]', spec):
+            if token.isdigit():
+                if figure_number is not None and int(token) != figure_number:
+                    break
+            elif len(token) == 1 and token.isalpha():
+                if first is None:
+                    first = token
+                elif token.isupper() != first.isupper():
+                    continue
+                letter = token.upper()
+                if ranging and previous and previous < letter:
+                    if ord(letter) - ord(previous) >= cls._MAX_PANELS:
+                        continue
+                    letters.update(chr(code) for code in range(ord(previous), ord(letter) + 1))
+                letters.add(letter)
+                previous, ranging = letter, False
+            elif token in '-–—' or token.lower() in ('to', 'through'):
+                ranging = True
+        return letters
+
+    @classmethod
+    def _enumerated_panels(cls, caption: str) -> Set[str]:
+        """Read corroborated panel markers without filling or truncating gaps.
+
+        A lone bracketed letter is weak evidence; an explicit 'Panel C' is not.
+        At least two alphabetic markers corroborate an implicit list.
+        """
+        found: Set[str] = set()
+        explicit: Set[str] = set()
+        for regex in (cls._BRACKETED_PANELS_RE, cls._PANEL_WORD_RE):
+            for match in regex.finditer(caption):
+                listed = cls._expand_panel_list(match.group(1))
+                found |= listed
+                if regex is cls._PANEL_WORD_RE:
+                    explicit |= listed
+        for match in cls._BRACKETED_RANGE_RE.finditer(caption):
+            found |= cls._expand_panel_list(f"{match.group(1)}-{match.group(2)}")
+        for regex in (cls._CLOSING_PAREN_PANEL_RE, cls._CAPITAL_DOT_PANEL_RE, cls._LETTER_COMMA_PANEL_RE):
+            found.update(match.group(1).upper() for match in regex.finditer(caption))
+
+        # "(i) first (ii) second" numbers items in Roman numerals: it is not panels I and V.
+        if cls._ROMAN_NUMERAL_RE.search(caption):
+            numbered = {numeral[0].upper() for numeral in cls._ROMAN_NUMERAL_RE.findall(caption)}
+            for match in cls._BRACKETED_PANELS_RE.finditer(caption):
+                spec = match.group(1)
+                if spec.lower() in cls._ROMAN_LETTERS and spec.lower() == spec and spec.upper() in numbered:
+                    found.discard(spec.upper())
+
+        return explicit | (found if len(found) >= 2 else set())
+
+    @classmethod
+    def _captioned_figures(cls, text: str) -> Dict[int, Set[str]]:
+        """Figures the poster text captions, with the panel letters each caption lists.
+
+        An empty set means no panels are named: a single-panel figure, or panels
+        described in words ("left panel") that cannot be counted."""
+        text = (text or '').replace('\r\n', '\n').replace('\r', '\n')
+        # A supplementary caption that starts a line is cut out with the rest of its paragraph,
+        # which ends the caption above it and keeps its panels out of the poster's; a
+        # supplementary mention inside a sentence only loses the reference itself.
+        text = cls._SUPPLEMENTARY_CAPTION_RE.sub('\n\n', text)
+        text = cls._SUPPLEMENTARY_FIGURE_RE.sub(' ', text)
+        figures: Dict[int, Set[str]] = {}
+        panel_cache: Dict[str, Set[str]] = {}
+
+        starts = list(cls._CAPTION_START_RE.finditer(text))
+        for i, start in enumerate(starts):
+            number = int(start.group(1))
+            if number <= 0:
+                continue
+            panels = figures.setdefault(number, set())
+            named = start.group('attached') or start.group('bracketed')
+            if named:  # "Figure 2B." or "Figure 2 (A-D)": the label itself names panels
+                panels |= cls._expand_panel_list(named, number)
+            limit = starts[i + 1].start() if i + 1 < len(starts) else len(text)
+            caption = text[start.end():min(limit, start.end() + cls._MAX_CAPTION_CHARS)]
+            end = cls._CAPTION_END_RE.search(caption)
+            # Only a blank line (not a heading) leaves room for panel lines after the title.
+            following = caption[end.end():] if end and not caption[end.start():end.end()].strip() else ''
+            caption = caption[:end.start()] if end else caption
+            listed = panel_cache.get(caption)
+            if listed is None:
+                listed = cls._enumerated_panels(caption)
+                if len(panel_cache) < 256:
+                    panel_cache[caption] = listed
+            panels |= listed
+            if not panels:
+                panels |= cls._own_number_panels(caption, number)
+            if not panels and following:
+                panels |= cls._panel_lines(following)
+        return figures
+
+    @classmethod
+    def _parse_figure_label(cls, label: Any) -> Optional[Tuple[Optional[int], Set[str]]]:
+        """Read a vision figure label as (figure number, panel letters).
+
+        "2" and "Figure 2" are the whole figure (no letters); "2A", "2.A",
+        "Fig. 2 (A)", "2A-2D" and "Figure 2, panel A" name panels; a bare panel
+        ("B", "Panel B") has no figure number. Labels that are not a numbered
+        poster figure ("Table 1", "Methods schematic (unnumbered)",
+        "Supplementary Figure 1") give None."""
+        text = str(label if label is not None else '').strip()
+        if (not text or cls._NON_FIGURE_LABEL_RE.search(text)
+                or re.search(r'\bunnumbered\b', text, re.IGNORECASE)):
+            return None
+        match = cls._LABEL_NUMBER_RE.match(text)
+        if match:
+            number = int(match.group(1))
+            if number <= 0:
+                return None
+            canonical = parse_analysis_label(text)
+            unsafe_range = re.search(r'\s[-–—]\s+[A-Za-z]\s+[A-Za-z]|[-–—][A-Za-z][-–—][A-Za-z]', text)
+            if (canonical and canonical[0] == number and canonical[1]
+                    and len(canonical[1]) <= cls._MAX_PANELS and not unsafe_range):
+                return canonical
+            panel = (cls._LABEL_ATTACHED_PANEL_RE.match(text, match.end())
+                     or cls._LABEL_SEPARATED_PANEL_RE.match(text, match.end()))
+            if panel and cls._MORE_PANELS_RE.match(text, panel.end()):
+                combined = parse_analysis_label(re.sub(r'\bthrough\b', 'to', text, flags=re.IGNORECASE))
+                if (combined and combined[0] == number and not unsafe_range
+                        and len(combined[1]) <= cls._MAX_PANELS):
+                    return combined
+                return number, cls._expand_panel_list(panel.group(1), number)
+            return number, (cls._expand_panel_list(panel.group(1), number) if panel else set())
+        match = cls._LABEL_FIGURE_RE.search(text)
+        if match:  # "Panel B of Figure 2"
+            number = int(match.group(1))
+            panel = cls._PANEL_WORD_RE.search(text)
+            return number, (cls._expand_panel_list(panel.group(1), number) if panel else set())
+        match = cls._LABEL_BARE_PANEL_RE.match(text)
+        if match:
+            return None, cls._expand_panel_list(match.group(1))
+        # Any other label that carries a number ("Graph 4", "Panel 2C") describes that figure.
+        match = cls._ANY_NUMBER_RE.search(text) or re.search(r'(?<![A-Za-z0-9])(\d{1,2})[A-Za-z](?![A-Za-z0-9])', text)
+        if match:
+            tail = re.match(r'[A-Za-z]', text[match.end(1):])
+            return int(match.group(1)), ({tail.group(0).upper()} if tail else set())
+        canonical = parse_analysis_label(text)
+        return canonical if canonical and canonical[0] is None else None
+
+    @staticmethod
+    def _alphabetic_panel_children(children: List[Dict]) -> bool:
+        """Disambiguate a lowercase i/v/x within an alphabetic sibling list."""
+        for child in children:
+            raw = next((child[key] for key in ('panel_label', 'panel', 'label', 'subfigure_label',
+                                               'subfigure', 'figure_number', 'number')
+                        if child.get(key) is not None), '')
+            token = str(raw).strip().strip('()[]')
+            if (len(token) == 1 and token.isascii() and token.isalpha()
+                    and (token.isupper() or token not in {'i', 'v', 'x'})):
+                return True
+        return False
+
+    @classmethod
+    def _child_figure_label(cls, child: Dict, parent: Optional[int], *, alphabetic=False):
+        """Use identical child ownership rules in counting and Markdown."""
+        panel_key = next((key for key in ('panel_label', 'panel', 'label', 'subfigure_label', 'subfigure')
+                          if child.get(key) is not None), None)
+        raw = (child[panel_key] if panel_key else child.get('figure_number') or child.get('number') or '?')
+        parsed = cls._parse_figure_label(raw)
+        if parent is not None and (panel_key or child.get('figure_number') is None
+                                   or (parsed and parsed[0] is None)):
+            token = str(raw).strip().strip('()[]')
+            if alphabetic and len(token) == 1 and token.isascii() and token.isalpha():
+                raw = token.upper()
+            try:
+                return unit_label(parent, raw)
+            except ValueError:
+                if parsed and parsed[0] is None:
+                    panels = {p.upper() if alphabetic and len(p) == 1 else p for p in parsed[1]}
+                    return '/'.join(unit_label(parent, p) for p in sorted(panels))
+        return raw
+
+    @classmethod
+    def _exclude_from_numbered_comparison(cls, fig: Dict) -> bool:
+        """Standalone tables/unnumbered graphics have no numbered-figure caption.
+
+        A table explicitly labelled as a figure panel (2B) is still that panel.
+        Exclusion from this comparison does not remove an analysis from Markdown.
+        """
+        label = str(fig.get('figure_number') or fig.get('number') or '').strip()
+        bare_label = re.sub(r'^fig(?:ure)?\.?\s+', '', label, flags=re.IGNORECASE)
+        kind = str(fig.get('figure_type') or fig.get('type') or '').strip()
+        if (fig.get('unnumbered') is True
+                or cls._NON_FIGURE_LABEL_RE.search(bare_label)
+                or re.search(r'\b(?:unnumbered|logos?)\b', f'{label} {kind}', re.IGNORECASE)):
+            return True
+        if re.match(r'^(?:tables?\b|supplement(?:ary|al)?\b|suppl\.?\b|extended\s+data\b)',
+                    kind, re.IGNORECASE):
+            parsed = cls._parse_figure_label(label)
+            return not (re.match(r'^tables?\b', kind, re.IGNORECASE) and parsed and parsed[1])
+        return False
+
+    @classmethod
+    def _figure_analysis_entries(cls, figures: List[Dict]) -> List[Dict]:
+        """Flatten structured panels while retaining their numbered parent.
+
+        A container and its children are not additional figure/panel units. Flat
+        responses remain unchanged, and unnumbered graphics stay standalone.
+        """
+        flattened: List[Dict] = []
+
+        def visit(fig, parent=None, depth=0, alphabetic=False):
+            if not isinstance(fig, dict):
+                return
+            candidate = dict(fig)
+            raw = candidate.get('figure_number') or candidate.get('number') or ''
+            if parent is not None:
+                raw = cls._child_figure_label(candidate, parent, alphabetic=alphabetic)
+                candidate['figure_number'] = raw
+            parsed = cls._parse_figure_label(raw)
+            children = []
+            if depth < 20 and parsed and parsed[0] is not None and not cls._exclude_from_numbered_comparison(candidate):
+                for key in ('panels', 'subfigures'):
+                    nested = candidate.get(key)
+                    if isinstance(nested, dict):
+                        children.extend({'panel_label': label, **child} if isinstance(child, dict)
+                                        else {'panel_label': label, 'description': child}
+                                        for label, child in nested.items() if isinstance(child, (dict, str)))
+                    elif isinstance(nested, (list, tuple)):
+                        children.extend(child for child in nested if isinstance(child, dict))
+            if children:
+                alphabetic_children = cls._alphabetic_panel_children(children)
+                for child in children:
+                    visit(child, parsed[0], depth + 1, alphabetic_children)
+            else:
+                groups = parse_analysis_labels(raw)
+                numbers = {n for n, _ in groups if n is not None}
+                if len(numbers) > 1 and not cls._exclude_from_numbered_comparison(candidate):
+                    for number, panels in groups:
+                        if number is not None:
+                            for panel in sorted(panels) or [None]:
+                                flattened.append({**candidate, 'figure_number': unit_label(number, panel)})
+                else:
+                    flattened.append(candidate)
+
+        for fig in figures:
+            visit(fig)
+        return flattened
+
+    @classmethod
+    def _figure_analysis_counts(cls, figures: List[Dict]) -> Dict[str, int]:
+        """Count unique numbered figures/panels, not parent-plus-panel entries."""
+        numbered: Dict[int, Set[str]] = {}
+        other = set()
+        for fig in cls._figure_analysis_entries(figures):
+            label = fig.get('figure_number') or fig.get('number') or ''
+            parsed = (None if cls._exclude_from_numbered_comparison(fig)
+                      else cls._parse_figure_label(label))
+            if parsed and parsed[0] is not None:
+                numbered.setdefault(parsed[0], set()).update(parsed[1])
+            else:
+                # Distinct unnumbered graphics can share the same label. Do not
+                # collapse them just because both are called 'Unnumbered'.
+                other.add((str(label), str(fig.get('title', '')), str(fig.get('description', ''))))
+        for number, panels in numbered.items():
+            if any(len(p) == 1 and p.isupper() for p in panels):
+                numbered[number] = {p.upper() if len(p) == 1 else p for p in panels}
+        panel_count = sum(len(panels) for panels in numbered.values())
+        numbered_units = sum(max(1, len(panels)) for panels in numbered.values())
+        return {'numbered_figure_count': len(numbered), 'labelled_panel_count': panel_count,
+                'numbered_unit_count': numbered_units, 'other_graphic_entry_count': len(other),
+                'analysis_unit_count': numbered_units + len(other)}
+
+    @classmethod
+    def _figure_coverage(cls, text: str, figures: List[Dict]) -> Optional[Tuple[int, List[str], List[str]]]:
+        """Compare the figures and sub-figures the text captions with those the analysis described.
+
+        Returns (captioned, undescribed, unmatched), or None when there is
+        nothing to compare (no figure in the text, or no analysed figure):
+          captioned    figures plus sub-figures the text names, e.g. 12 for four
+                       figures captioned with 2, 4, 3 and 3 panels;
+          undescribed  captioned figures or panels with no description ("2C");
+          unmatched    numbered figures/panels the text never mentions.
+
+        A whole-figure description ("2") covers all of that figure's panels and a
+        panel description ("2C") covers one. A panel the caption does not list
+        (the poster draws panels its caption never names) is not unmatched, so
+        presenting sub-figures differently on each side cannot be penalised.
+        When no analysed label names a figure at all, the sides can only be
+        compared by count, and only at the level of whole figures, since one
+        entry may cover all the panels of a figure."""
+        captioned = cls._captioned_figures(text)
+        if not captioned or not figures:
+            return None
+        expected = sum(max(1, len(listed)) for listed in captioned.values())
+        entries = [fig for fig in cls._figure_analysis_entries(figures)
+                   if not cls._exclude_from_numbered_comparison(fig)]
+        if not entries:
+            return None
+
+        whole: Set[int] = set()
+        panels: Dict[int, Set[str]] = {}
+        loose: Set[str] = set()
+        unmatched: List[str] = []
+        for fig in entries:
+            label = fig.get('figure_number') or fig.get('number')
+            parsed = cls._parse_figure_label(label)
+            if parsed is None:
+                continue  # An unreadable/non-numbered label does not prove an extra numbered figure.
+            elif parsed[0] is None:
+                loose |= parsed[1]
+            elif parsed[1]:
+                panels.setdefault(parsed[0], set()).update(parsed[1])
+            else:
+                whole.add(parsed[0])
+
+        if not (whole or panels or loose):
+            unlabelled = {(str(fig.get('figure_number') or fig.get('number') or ''),
+                          str(fig.get('title', '')), str(fig.get('description', ''))) for fig in entries}
+            missing = max(0, len(captioned) - len(unlabelled))
+            return len(captioned), ['(unlabelled)'] * missing, []
+
+        for letter in sorted(loose):  # a bare "B": the first captioned figure with a panel B still undescribed
+            owner = next((number for number in sorted(captioned)
+                          if letter in captioned[number] and number not in whole
+                          and letter not in panels.get(number, set())), None)
+            if owner is None:
+                unmatched.append(letter)
+            else:
+                panels.setdefault(owner, set()).add(letter)
+
+        undescribed: List[str] = []
+        for number in sorted(captioned):
+            if number in whole:
+                continue
+            listed, seen = captioned[number], panels.get(number, set())
+            seen = {letter.upper() if letter.upper() in listed else letter for letter in seen}
+            if listed:
+                undescribed.extend(unit_label(number, letter) for letter in sorted(listed - seen))
+            elif not seen:
+                undescribed.append(str(number))
+
+        # A label for a figure the text never captions has no caption to match, but if the
+        # text names that figure anywhere the caption was probably just not recognised
+        # (it starts mid-line, or in a layout the reader does not know): never a mismatch.
+        mentioned = {int(m.group(1)) for m in
+                     re.finditer(cls._FIGURE_NUMBER, cls._SUPPLEMENTARY_FIGURE_RE.sub(' ', text or ''), re.IGNORECASE)}
+        for number in sorted(whole | set(panels)):
+            if number not in captioned and number not in mentioned:
+                names = sorted(panels.get(number, set())) or [None]
+                unmatched.extend(unit_label(number, name) for name in names)
+        return expected, undescribed, sorted(set(unmatched))
+
     def calculate_quality_score(self, text: str, figures: List[Dict], sections: Dict,
                                extraction_method: str) -> Dict[str, Any]:
         """Calculate quality scores for the extracted content with enhanced checks
@@ -1887,6 +2180,20 @@ Extracted text:
             Dictionary with quality metrics and overall score
         """
         scores = {}
+        analysis_entries = self._figure_analysis_entries(figures)
+        counts = self._figure_analysis_counts(figures)
+        captioned = self._captioned_figures(text)
+        coverage = self._figure_coverage(text, figures)
+        scores['figure_counts'] = {**counts, 'raw_analysis_entry_count': len(figures),
+                                  'captioned_numbered_figure_count': len(captioned),
+                                  'captioned_labelled_panel_count': sum(len(p) for p in captioned.values())}
+        scores['figure_coverage'] = {
+            'status': 'assessed' if coverage is not None else 'unassessed',
+            'expected_count': coverage[0] if coverage is not None else None,
+            'covered_count': coverage[0] - len(coverage[1]) if coverage is not None else None,
+            'missing_units': coverage[1] if coverage is not None else [],
+            'unmatched_entries': coverage[2] if coverage is not None else [],
+        }
 
         # Text extraction quality (0-10)
         text_score = 0
@@ -1912,38 +2219,34 @@ Extracted text:
         # Figure analysis quality (0-10)
         figure_score = 0
         if figures:
-            figure_score = min(7, len(figures) * 1.5)  # Base on count
+            figure_score = min(7, counts['analysis_unit_count'] * 1.5)
+            bonus_entries = [fig for fig in [*figures, *analysis_entries] if isinstance(fig, dict)]
 
             # Check for detailed descriptions
-            has_detailed = any('detailed_analysis' in fig for fig in figures)
+            has_detailed = any('detailed_analysis' in fig for fig in bonus_entries)
             if has_detailed:
                 figure_score += 2
 
             # Check for key findings
-            has_findings = any(fig.get('key_findings') for fig in figures)
+            has_findings = any(fig.get('key_findings') for fig in bonus_entries)
             if has_findings:
                 figure_score += 1
 
         scores['figure_analysis'] = min(10, figure_score)
 
-        # Structure parsing quality (0-10)
-        # NOTE: Abstracts are not always present on posters (poster itself is the abstract)
-        # Focus on core scientific sections: methods, results, conclusions
-        structure_score = 0
-        core_sections = ['methods', 'results', 'conclusions']
-        optional_sections = ['abstract', 'objective', 'background']
-
-        # Core sections: 3 points each (max 9 points)
-        for section in core_sections:
-            if sections.get(section) and len(sections[section]) > 50:
-                structure_score += 3.0
-
-        # Optional sections: bonus points if present (max 3 additional points)
-        for section in optional_sections:
-            if sections.get(section) and len(sections[section]) > 50:
-                structure_score += 0.5
-
-        scores['structure_parsing'] = min(10, structure_score)
+        # Structure quality (0-10). A poster is not organised like a paper, so this no longer looks for
+        # Methods/Results/Conclusions. It measures what the output promises: the text is organised under
+        # headings, and each described figure can be put where it sits (by its caption or its section)
+        # instead of being listed at the end. The key keeps its old name so logs and callers do not change.
+        headed = len(re.findall(r'^[ \t]*#{1,6}[ \t]+\S', text or '', re.MULTILINE))
+        structure_score = 4.0 if headed >= 3 else (2.0 if headed >= 1 else 0.0)
+        figure_entries = [fig for fig in figures if isinstance(fig, dict)]
+        if figure_entries:
+            placed, _ = self._place_figures(text or '', figure_entries)
+            structure_score += 6.0 * len(placed) / len(figure_entries)
+        else:
+            structure_score += 6.0  # nothing to place
+        scores['structure_parsing'] = min(10, round(structure_score, 2))
 
         # NEW: Template contamination check
         template_penalty = 0
@@ -1983,19 +2286,25 @@ Extracted text:
         caption_score = max(0, caption_score)
         scores['caption_quality'] = caption_score
 
-        # NEW: Figure-caption consistency check (count unique figure numbers, not total mentions)
-        vision_figure_count = len(figures)
-        text_figure_numbers = set(re.findall(r'Figure\s+(\d+)[:\.]', text, re.IGNORECASE))
-        text_caption_count = len(text_figure_numbers)
-
+        # Compare identities at the same figure/panel level, never raw analysis
+        # entry count against the number of whole-figure captions. Standalone
+        # tables/unnumbered graphics are outside this numbered comparison.
         consistency_penalty = 0
-        if vision_figure_count > 0 and text_caption_count > 0:
+        if coverage is not None:
+            captioned_count, undescribed, unmatched = coverage
+            logger.info(f"  Figure/panel comparison: {len(captioned)} numbered figures, "
+                        f"{captioned_count} captioned figure/panel units; "
+                        f"{counts['numbered_unit_count']} numbered units analysed; "
+                        f"{counts['other_graphic_entry_count']} other graphic entries")
+            mismatches = len(undescribed) + len(unmatched)
             # Allow some tolerance (±1 figure)
-            if abs(vision_figure_count - text_caption_count) > 1:
-                consistency_penalty = abs(vision_figure_count - text_caption_count) * self.CONSISTENCY_PENALTY_PER_MISMATCH
+            if mismatches > 1:
+                consistency_penalty = mismatches * self.CONSISTENCY_PENALTY_PER_MISMATCH
                 # Cap penalty to prevent excessive point loss
                 consistency_penalty = min(self.MAX_CONSISTENCY_PENALTY, consistency_penalty)
-                logger.warning(f"⚠ Figure-caption mismatch: Vision={vision_figure_count}, Text captions={text_caption_count} (-{consistency_penalty} points)")
+                logger.warning(f"⚠ Figure-caption mismatch: {captioned_count} captioned figures/panels, "
+                               f"no description for [{', '.join(undescribed)}], "
+                               f"no caption for [{', '.join(unmatched)}] (-{consistency_penalty} points)")
 
         scores['figure_caption_consistency'] = consistency_penalty
 
@@ -2056,19 +2365,6 @@ Extracted text:
                 if tiny_ratio > 0.4:
                     issues.append("High text fragmentation detected")
 
-        # Check for missing critical sections
-        # NOTE: Abstracts are optional on posters (poster itself is the abstract)
-        # Only warn about truly critical missing sections
-
-        if not sections.get('results') or len(sections['results']) < 50:
-            # Results are critical - should be present
-            issues.append("Results section missing or very short")
-
-        if not sections.get('methods') or len(sections['methods']) < 50:
-            # Methods help understand the work
-            if not sections.get('objective') and not sections.get('background'):
-                issues.append("Methods and context sections (objective/background) missing")
-
         # Check figures
         if not figures:
             issues.append("No figures analyzed")
@@ -2083,140 +2379,41 @@ Extracted text:
 
         return issues
 
-    def extract_sections_and_summary(self, text: str, figures: List[Dict],
-                                     structure: Dict = None) -> Tuple[Dict, str]:
-        """Extract poster sections and executive summary in a single API call.
-
-        Returns:
-            Tuple of (sections_dict, executive_summary_string)
-        """
-        sections = {
-            'title': '', 'authors': '', 'institution': '',
-            'abstract': '', 'objective': '', 'results': '',
-            'conclusions': '', 'methods': ''
-        }
-
-        client = self.get_anthropic_client()
-        if not client:
-            # Fallback to regex parsing
-            sections = self.parse_poster_structure(text)
-            return sections, ""
-
-        # Build figure context
-        figure_findings = ""
-        if figures:
-            findings = []
-            for fig in figures[:5]:
-                for f in fig.get('key_findings', [])[:2]:
-                    findings.append(f)
-            if findings:
-                figure_findings = "\nKey figure findings: " + "; ".join(findings[:8])
-
-        section_names_hint = ""
-        if structure and structure.get('sections'):
-            names = []
-            for s in structure['sections']:
-                if isinstance(s, dict):
-                    names.append(s.get('name', ''))
-                else:
-                    names.append(str(s))
-            section_names_hint = f"\nIdentified sections on poster: {', '.join(names)}"
-
-        prompt = f"""Analyze this scientific poster text and produce TWO outputs separated by "---SUMMARY---":
-
-SECTION 1: Extract section content as JSON with these keys (empty string if not found):
-- abstract, objective, methods, results, conclusions
-{section_names_hint}
-
-SECTION 2: A 2-3 sentence executive summary capturing the main research question, approach, and key finding.
-{figure_findings}
-
-Text:
----
-{text[:15000]}
----
-
-Output format:
-```json
-{{"abstract": "...", "objective": "...", "methods": "...", "results": "...", "conclusions": "..."}}
-```
-
----SUMMARY---
-
-[2-3 sentence executive summary here]"""
-
-        try:
-            message = client.messages.create(
-                model=self.VISION_MODEL,
-                max_tokens=4096,
-                messages=[{"role": "user", "content": prompt}]
-            )
-
-            response = first_text(message)
-            logger.info(f"Sections + summary: {len(response)} chars "
-                       f"(in:{message.usage.input_tokens}, out:{message.usage.output_tokens})")
-
-            if "---SUMMARY---" in response:
-                parts = response.split("---SUMMARY---", 1)
-                sections_text = parts[0].strip()
-                executive_summary = parts[1].strip()
-            else:
-                sections_text = response
-                executive_summary = ""
-
-            # Parse sections JSON
-            parsed = self.parse_json_response(sections_text)
-            if parsed:
-                for key in ['abstract', 'objective', 'methods', 'results', 'conclusions']:
-                    if key in parsed and parsed[key]:
-                        sections[key] = parsed[key]
-                logger.info(f"✓ Extracted sections: {', '.join(k for k, v in sections.items() if v)}")
-            else:
-                # Fallback to regex
-                logger.warning("JSON parse failed for sections, using regex fallback")
-                sections = self.parse_poster_structure(text)
-
-            if executive_summary:
-                logger.info(f"✓ Executive summary: {len(executive_summary)} chars")
-
-            return sections, executive_summary
-
-        except Exception as e:
-            logger.error(f"Error in combined sections+summary: {e}")
-            sections = self.parse_poster_structure(text)
-            return sections, ""
-
     def generate_markdown(self, poster_num: str, metadata_row: Optional[Dict],
                          text: str, figures: List[Dict], extraction_method: str,
                          pdf_path: Path = None, structure: Dict = None,
                          executive_summary: str = None, quality_scores: Dict = None) -> str:
-        """Generate enhanced structured markdown from poster content
+        """Generate the poster markdown: a metadata header, then the poster's own text once, in reading
+        order, with each figure's vision description added where that figure sits on the poster.
+
+        There is no Abstract/Methods/Results/Conclusions template: posters do not follow the layout of
+        a paper, and cutting their text into those slots duplicated it.
 
         Args:
             poster_num: Poster number
             metadata_row: Row from Excel metadata
-            text: Extracted text
+            text: Extracted text, already in reading order
             figures: List of figure dictionaries with Vision AI analysis
             extraction_method: Method used for text extraction
-            pdf_path: Optional PDF path for additional processing
-            structure: Optional poster structure from Vision AI
-            executive_summary: Optional executive summary
+            pdf_path: Unused, kept for compatibility
+            structure: Optional poster structure from Vision AI (title, authors, affiliation)
+            executive_summary: Unused, kept for compatibility
             quality_scores: Optional quality scores
 
         Returns:
             Formatted markdown string
         """
-
-        sections = self.parse_poster_structure(text)
-
-        # Extract figure captions and positions
         figure_captions = self.extract_figure_captions(text)
-        figure_positions = self.find_figure_positions(text, figures) if figures else {}
 
         md = []
 
+        # Fallback title (used when neither the metadata nor the vision structure gives one): the first
+        # "# Title" heading of the text, which may come after a conference line, else its first line.
+        text_lines = (text or '').splitlines()
+        heading = next((ln for ln in text_lines if re.match(r'^\s*#\s+\S', ln)), None)
+        first_line = heading if heading is not None else next((ln for ln in text_lines if ln.strip()), '')
+        title = re.sub(r'^\s*#{1,6}\s*', '', first_line).strip()
         # YAML-style metadata header
-        title = sections.get('title', '')
         if metadata_row:
             title_col = self.column_map['title']
             meta_title = metadata_row.get(title_col) or metadata_row.get('title')
@@ -2225,8 +2422,22 @@ Output format:
         if structure and structure.get('title'):
             title = structure['title']
 
+        # The numbers the poster itself prints. The file name is only an identifier for the output file; it is not
+        # presented as the poster's number. A metadata sheet, when given, is the programme's own record and wins.
+        printed = self.printed_numbers(text)
+        poster_number = printed['poster']
+        abstract_number = printed['abstract']
+        if metadata_row:
+            for col in ([self.column_map['poster_number']] if isinstance(self.column_map['poster_number'], str)
+                        else self.column_map['poster_number']):
+                if col in metadata_row and metadata_row[col] and str(metadata_row[col]) != 'nan':
+                    poster_number = str(metadata_row[col]).strip()
+                    break
+
         md.append("---\n")
-        md.append(f"poster_number: {poster_num}\n")
+        md.append(f"poster_number: {poster_number or self.NOT_STATED}\n")
+        md.append(f"abstract_number: {abstract_number or self.NOT_STATED}\n")
+        md.append(f"source_file_id: {poster_num}\n")
         if metadata_row:
             interested_col = self.column_map['interested']
             if interested_col != self.DEFAULT_COLUMN_MAP['interested']:
@@ -2256,20 +2467,25 @@ Output format:
                 if col in metadata_row and metadata_row[col] and str(metadata_row[col]) != 'nan':
                     md.append(f"{yaml_key}: {metadata_row[col]}\n")
 
-        md.append(f"extraction_method: {extraction_method}\n")
+        # "native_low_quality" is an internal flag (the PDF's own text layer was fragmented, so OCR was tried). When the
+        # vision step then rewrote the text from the image, that flag says nothing about the text in this file, so the
+        # file shows the method without it and the footer says what was weak.
+        shown_method = re.sub(r'native_low_quality', 'native', str(extraction_method))
+        weak_native = 'native_low_quality' in str(extraction_method)
+        md.append(f"extraction_method: {shown_method}\n")
         md.append(f"vision_model: {self.VISION_MODEL}\n")
         md.append(f"processing_date: {datetime.now().strftime('%Y-%m-%d')}\n")
 
         if quality_scores:
             md.append(f"quality_overall: {quality_scores['overall']}/10\n")
             md.append(f"quality_assessment: {quality_scores['assessment']}\n")
+            if quality_scores.get('kept_below_threshold'):
+                md.append("below_quality_threshold: true  # the pipeline scored this poster below its threshold and kept it on request\n")
 
         md.append("---\n\n")
 
         # Title and header
         md.append(f"# {title}\n\n")
-
-        md.append(f"**Poster Number**: #{poster_num}\n\n")
 
         authors = None
         affiliation = None
@@ -2285,240 +2501,345 @@ Output format:
         if not affiliation and structure and structure.get('affiliation'):
             affiliation = structure['affiliation']
 
-        if authors:
-            md.append(f"**Authors**: {authors}\n\n")
+        # Header: title (above), authors, poster number, abstract number. What the poster does not state is
+        # said so, not left out and not guessed.
+        # "Not stated on the poster" is only said when the poster was actually read: if the structure step returned
+        # nothing, the authors may well be in the text below, so that is what the header says instead.
+        no_authors = ('not read separately; see the poster text below' if not structure
+                      else self.NOT_STATED)
+        md.append(f"**Authors**: {authors or no_authors}\n\n")
+        md.append(f"**Poster number**: {poster_number or self.NOT_STATED}\n\n")
+        md.append(f"**Abstract number**: {abstract_number or self.NOT_STATED}"
+                  + (f" (the poster prints #{printed['unlabelled']} without saying which kind of number it is)"
+                     if printed['unlabelled'] and not abstract_number and not poster_number else '')
+                  + "\n\n")
         if affiliation:
             md.append(f"**Affiliation**: {affiliation}\n\n")
 
         md.append("---\n\n")
 
-        # Executive Summary
-        if executive_summary:
-            md.append("## Executive Summary\n\n")
-            md.append(f"{executive_summary}\n\n")
-            md.append("---\n\n")
+        # The poster's own text once, in reading order, with the figure descriptions where the figures sit.
+        # The title is written above, so the one line of the text that only repeats it is not written twice.
+        # That line is the first "# Title" heading (the poster may open with a conference line before it).
+        body_text = (text or '').replace('\r\n', '\n').replace('\r', '\n')
+        # The line is found by its words alone (emphasis marks, tags and punctuation ignored: "*word*" and "word" are the same
+        # word), whether the model wrote it as a heading or as a plain line, among the first lines of the text. A short title
+        # (under four words) is not matched, since an ordinary line could be the same few words.
+        def _title_words(value: str) -> str:
+            return re.sub(r'\W+', ' ', re.sub(r'<[^>]+>', '', re.sub(r'[*_`]', '', str(value)))).strip().lower()
 
-        # Abstract
-        if sections['abstract']:
-            md.append("## Abstract\n\n")
-            md.append(f"{sections['abstract']}\n\n")
-            md.append("---\n\n")
+        wanted = _title_words(title)
+        lines = body_text.split('\n')
+        if len(wanted.split()) >= 4:
+            seen = 0
+            for i, ln in enumerate(lines):
+                if not ln.strip():
+                    continue
+                seen += 1
+                if seen > self.TITLE_SEARCH_LINES:
+                    break
+                if _title_words(re.sub(r'^\s*#{1,6}\s*', '', ln)) == wanted:
+                    del lines[i]
+                    break
+        # The authors and the affiliation are written above too, so the line of the text that gives them is
+        # not written twice. Lines are compared by their words only (markdown marks, superscripts and
+        # footnote symbols removed), and a line matches only when it carries most of the header's words.
+        # The authors field can carry the reader's own remark in parentheses ("(presenting author, underlined; contact: ...)");
+        # those words are not on the poster's name line, so they are left out of the comparison.
+        def _words(value: str, drop_remarks: bool = False) -> List[str]:
+            value = re.sub(r'\([^()]*\)', ' ', str(value)) if drop_remarks else str(value)
+            return re.findall(r'[a-z]{2,}', re.sub(r'[\d¹²³⁴⁵⁶⁷⁸⁹⁰*†‡§]', ' ', value.lower()))
 
-        # Objective
-        if sections['objective']:
-            md.append("## Objective\n\n")
-            md.append(f"{sections['objective']}\n\n")
-            md.append("---\n\n")
+        for header_value, is_authors in ((authors, True), (affiliation, False)):
+            header_words = _words(header_value, drop_remarks=is_authors) if header_value else []
+            if len(header_words) < 3:
+                continue
+            for i, ln in enumerate(lines):
+                if ln.lstrip().startswith('#') or not ln.strip():
+                    continue
+                line_words = _words(ln)
+                if len(line_words) < 3:
+                    continue
+                shared = sum(1 for w in header_words if w in set(line_words))
+                if shared >= 0.8 * len(header_words) and len(line_words) <= 1.5 * len(header_words) + 4:
+                    del lines[i]
+                    break
+        # Removing a line can leave a run of blank lines behind. Three or more blank lines render exactly like one
+        # in markdown, so they are collapsed; one or two blank lines are the poster's own and are left alone.
+        body_text = re.sub(r'\n{4,}', '\n\n', '\n'.join(lines)).lstrip('\n')
+        md.append(self._body_with_figures(body_text, figures, figure_captions))
 
-        # Methods
-        if sections['methods']:
-            md.append("## Methods\n\n")
-            md.append(f"{sections['methods']}\n\n")
-            md.append("---\n\n")
-
-        # Results with integrated figures
-        md.append("## Results\n\n")
-
-        # Add detailed figure analyses (main content)
+        # Footer: how this file was made, kept short and after the content
+        md.append("\n---\n\n")
+        md.append("*Text read from the poster and put in reading order by the vision model; the quoted "
+                  "\"Vision description\" blocks are the model's reading of each graphic, not the poster's wording.*\n\n")
+        footer = [f"extraction: {shown_method}", f"model: {self.VISION_MODEL}"]
+        if weak_native:
+            footer.append("the PDF's own text layer was fragmented, so the text was read from the image")
         if figures:
-            for fig in figures:
-                md.append(self._format_figure_markdown(fig, figure_captions))
-                md.append("---\n\n")
-        elif sections.get('results'):
-            # No figures, just show results text
-            md.append(f"{sections['results']}\n\n")
-            md.append("---\n\n")
-
-        # Conclusions
-        if sections['conclusions']:
-            md.append("## Conclusions\n\n")
-            md.append(f"{sections['conclusions']}\n\n")
-            md.append("---\n\n")
-
-        # Quality Validation
+            counts = self._figure_analysis_counts(figures)
+            footer.append(f"figures described: {counts['numbered_unit_count']} numbered"
+                          + (f" + {counts['other_graphic_entry_count']} other" if counts['other_graphic_entry_count'] else ''))
         if quality_scores:
-            md.append("## Quality Assessment\n\n")
-            md.append(f"**Overall Quality**: {quality_scores['overall']}/10 - {quality_scores['assessment']}\n\n")
-            md.append("**Component Scores**:\n")
-            md.append(f"- Text Extraction: {quality_scores['text_extraction']}/10\n")
-            md.append(f"- Figure Analysis: {quality_scores['figure_analysis']}/10\n")
-            md.append(f"- Structure Parsing: {quality_scores['structure_parsing']}/10\n\n")
-
-            # Add quality issues if any
-            issues = self.validate_output_quality(text, figures, sections)
-            if issues:
-                md.append("**Quality Issues Detected**:\n")
-                for issue in issues:
-                    md.append(f"- {issue}\n")
-                md.append("\n")
-
-            md.append("---\n\n")
-
-        # Full text
-        md.append("## Full Extracted Text\n\n")
-        md.append("<details>\n<summary>Click to expand full text</summary>\n\n")
-        md.append(f"```\n{text}\n```\n\n")
-        md.append("</details>\n\n")
-
-        # Processing Metadata
-        md.append("---\n\n")
-        md.append("## Processing Metadata\n\n")
-        md.append(f"- **Extraction Method**: {extraction_method}\n")
-        md.append(f"- **Vision Model**: {self.VISION_MODEL}\n")
-        if figures:
-            md.append(f"- **Number of Figures**: {len(figures)}\n")
-            has_detailed = sum(1 for f in figures if 'detailed_analysis' in f)
-            if has_detailed:
-                md.append(f"  - With detailed analysis: {has_detailed}\n")
-        md.append(f"- **Text Length**: {len(text)} characters, {len(text.split())} words\n")
-        md.append(f"- **Processing Date**: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+            footer.append(f"quality: {quality_scores['overall']}/10 ({quality_scores['assessment']})")
+            coverage = quality_scores.get('figure_coverage', {})
+            if coverage.get('missing_units'):
+                footer.append('not described: ' + ', '.join(coverage['missing_units']))
+        footer.append(f"processed: {datetime.now().strftime('%Y-%m-%d')}")
+        md.append(f"*{' | '.join(footer)}*\n")
 
         return ''.join(md)
 
-    def _interleave_figures_with_text(self, results_text: str, figures: List[Dict],
-                                      figure_positions: Dict[str, Dict],
-                                      figure_captions: Dict[str, str],
-                                      full_text: str) -> str:
-        """Interleave figures with Results text at their mention positions
+    # ── Numbers printed on the poster ────────────────────────────────────────────────────────────
+    # A poster prints its poster number and its abstract number in its header area, labelled ("Poster No. 1111",
+    # "Abstract #2222", "Abstract Presentation Number # 333") or, for many, as a bare "#4444". Only the labelled
+    # forms are filed under a name: a bare "#4444" is reported as printed without a label, because nothing in the
+    # document says which number it is. An id that is a gene name ("Abstract GENE1"), a year ("Poster 2000"), a
+    # board position ("Poster board #14") or a heading ("# CODE123 Title") is not a number.
+    _PRINTED_ID = r'([A-Z]{0,4}[ \-]?\d{1,5}[A-Z]?)'
+    _PRINTED_MARK = r'\s*(?:#\s*)?[:.]?\s*(?:#\s*)?'
+    _POSTER_NUMBER_RE = re.compile(r'(?i)\bposter\s*(?:presentation\s*)?(?:no\.?|number|nr\.?|#|id)' + _PRINTED_MARK + _PRINTED_ID)
+    _POSTER_BARE_RE = re.compile(r'(?<![\w/])[Pp]oster\s+([A-Z]{0,3}\d{2,5})(?![\w.\-])(?!\s*[:\-–]\s*[a-z])')
+    _ABSTRACT_NUMBER_RE = re.compile(
+        r'(?i)\b(?:abstract(?:\s+presentation)?|presentation)\s*(?:no\.?|number|nr\.?|#|id)' + _PRINTED_MARK + _PRINTED_ID)
+    _ABSTRACT_COLON_RE = re.compile(r'(?<![\w])[Aa]bstract\s*:\s*((?:[A-Z]{1,3})?\d{3,5})\b')
+    _BOARD_BEFORE_RE = re.compile(r'(?i)board\s*$')
+    _UNLABELLED_NUMBER_RE = re.compile(
+        r'^[ \t]*#[ \t]?((?:[A-Z]{1,2})?\d{3,5})[ \t]*$'
+        r'|(?<![\w&#])(?<!^)#[ \t]?((?:[A-Z]{1,2})?\d{3,5})\b(?!\s*[-–]\s*\d)', re.MULTILINE)
+    NOT_STATED = 'not stated on the poster'
 
-        Splits the Results text and inserts figure descriptions where mentioned
+    @classmethod
+    def printed_numbers(cls, text: str, head_chars: int = 2500) -> Dict[str, Optional[str]]:
+        """The poster number and abstract number a poster prints in its header area of the text.
 
-        Args:
-            results_text: Results section text
-            figures: List of figure dictionaries
-            figure_positions: Dictionary mapping figure numbers to position info
-            figure_captions: Extracted figure captions
-            full_text: Full poster text (for better position matching)
+        Returns {'poster', 'abstract', 'unlabelled'}; a value is None when the poster does not state it.
+        'unlabelled' is a bare "#1234" and is only given when neither labelled number is found."""
+        head = (text or '')[:head_chars]
 
-        Returns:
-            Markdown string with figures interleaved in text
-        """
-        # Build list of (position, content_type, content) tuples
-        content_items = []
+        def first(rx):
+            for match in rx.finditer(head):
+                if cls._BOARD_BEFORE_RE.search(head[max(0, match.start() - 8):match.start()]):
+                    continue
+                value = re.sub(r'\s+', '', next(g for g in match.groups() if g)).strip('-')
+                digits = re.sub(r'\D', '', value)
+                if not digits:
+                    continue
+                if re.match(r'[A-Z]', value) and len(digits) < 3:
+                    continue
+                if rx is cls._POSTER_BARE_RE and value == digits and len(digits) == 4 and 2015 <= int(digits) <= 2035:
+                    continue
+                return value
+            return None
 
-        # Add all figure positions
+        poster = first(cls._POSTER_NUMBER_RE) or first(cls._POSTER_BARE_RE)
+        abstract = first(cls._ABSTRACT_NUMBER_RE) or first(cls._ABSTRACT_COLON_RE)
+        unlabelled = None if (poster or abstract) else first(cls._UNLABELLED_NUMBER_RE)
+        return {'poster': poster, 'abstract': abstract, 'unlabelled': unlabelled}
+
+    # ── Placing figure descriptions inside the poster text ───────────────────────────────────────
+    # The poster's text (already in reading order) is written once and unchanged. A figure's description is
+    # added as its own paragraph at the END of that figure's block (its caption plus whatever follows it up
+    # to the next heading or caption), so no sentence is ever split. Figures with a printed number go after
+    # that figure's caption; the others go after the poster section whose wording they share; whatever
+    # matches neither is listed once at the end, under its own heading. Nothing is dropped.
+    _HEADING_LINE_RE = re.compile(r'^[ \t]*#{1,6}[ \t]+\S')
+    _STOPWORDS = frozenset(
+        'the of and in to a for with by on is are at as from vs versus between after before this that these those '
+        'or an be was were its their into across using under over'.split())
+    _PLACEMENT_MIN_SHARE = 0.5      # share of a figure's title words found in a section
+    _PLACEMENT_MIN_MARGIN = 0.25    # ... and by how much it beats the next-best section
+
+    @classmethod
+    def _line_end(cls, text: str, pos: int) -> int:
+        """Smallest offset >= pos that is the start of a line (never inside a line)."""
+        if pos <= 0 or pos >= len(text) or text[pos - 1] == '\n':
+            return min(max(pos, 0), len(text))
+        newline = text.find('\n', pos)
+        return len(text) if newline == -1 else newline + 1
+
+    @classmethod
+    def _figure_block_ends(cls, text: str) -> Dict[int, int]:
+        """Offset at which each captioned figure's block ends, by figure number (first caption wins)."""
+        text = text or ''
+        starts = list(cls._CAPTION_START_RE.finditer(text))
+        ends: Dict[int, int] = {}
+        for i, start in enumerate(starts):
+            number = int(start.group(1))
+            if number in ends or number <= 0:
+                continue
+            limit = starts[i + 1].start() if i + 1 < len(starts) else len(text)
+            end = limit
+            pos = text.find('\n', start.end())
+            while pos != -1 and pos < limit:
+                line_end = text.find('\n', pos + 1)
+                line = text[pos + 1:line_end if line_end != -1 else limit]
+                if cls._HEADING_LINE_RE.match(line):
+                    end = pos + 1
+                    break
+                pos = line_end
+            ends[number] = cls._line_end(text, max(start.end(), min(end, limit)))
+        return ends
+
+    @classmethod
+    def _content_words(cls, value: Any) -> Set[str]:
+        return {w for w in re.findall(r'[a-z0-9][a-z0-9\-]{2,}', str(value or '').lower())
+                if w not in cls._STOPWORDS}
+
+    @classmethod
+    def _poster_sections(cls, text: str) -> List[Tuple[str, int, int]]:
+        """(heading, start, end) of each markdown-headed section of the poster text; end is where the section's block ends."""
+        heads = [(m.start(), m.group(0).strip('# \t')) for m in re.finditer(r'^[ \t]*#{1,6}[ \t]+.+$', text or '', re.MULTILINE)]
+        return [(title, pos, heads[i + 1][0] if i + 1 < len(heads) else len(text))
+                for i, (pos, title) in enumerate(heads)]
+
+    def _place_figures(self, text: str, figures: List[Dict]) -> Tuple[List[Tuple[int, Dict, str]], List[Dict]]:
+        """Decide where each figure's description goes.
+
+        Returns (placed, unplaced). `placed` holds (offset, figure, basis) with basis 'caption' or 'section';
+        `unplaced` holds the figures that match neither and go at the end."""
+        ends = self._figure_block_ends(text)
+        sections = self._poster_sections(text)
+        placed: List[Tuple[int, Dict, str]] = []
+        unplaced: List[Dict] = []
         for fig in figures:
-            fig_num_raw = fig.get('figure_number', '?')
-            fig_num = re.sub(r'^Figure\s+', '', str(fig_num_raw), flags=re.IGNORECASE)
+            if not isinstance(fig, dict):
+                continue
+            parsed = self._parse_figure_label(fig.get('figure_number') or fig.get('number'))
+            if parsed and parsed[0] is not None and parsed[0] in ends and not self._exclude_from_numbered_comparison(fig):
+                placed.append((ends[parsed[0]], fig, 'caption'))
+                continue
+            query = self._content_words(fig.get('title'))
+            if len(query) >= 2 and sections:
+                scored = sorted(((len(query & self._content_words(f'{title} {text[a:b]}')) / len(query), b)
+                                 for title, a, b in sections), reverse=True)
+                second = scored[1][0] if len(scored) > 1 else 0.0
+                if scored[0][0] >= self._PLACEMENT_MIN_SHARE and scored[0][0] - second >= self._PLACEMENT_MIN_MARGIN:
+                    placed.append((self._line_end(text, scored[0][1]), fig, 'section'))
+                    continue
+            unplaced.append(fig)
+        return placed, unplaced
 
-            if fig_num in figure_positions:
-                pos = figure_positions[fig_num]['position']
-                content_items.append((pos, 'figure', fig))
+    def _body_with_figures(self, text: str, figures: List[Dict], figure_captions: Dict[str, str]) -> str:
+        """The poster text once and unchanged, with each figure's description inserted where the figure sits."""
+        text = (text or '').replace('\r\n', '\n').replace('\r', '\n')
+        placed, unplaced = self._place_figures(text, figures)
+        by_offset: Dict[int, List[Tuple[Dict, str]]] = {}
+        for offset, fig, basis in placed:
+            by_offset.setdefault(offset, []).append((fig, basis))
+        out: List[str] = []
+        last = 0
+        for offset in sorted(by_offset):
+            out.append(text[last:offset])
+            before = ''.join(out)
+            lead = '' if before.endswith('\n\n') or not before else ('\n' if before.endswith('\n') else '\n\n')
+            out.append(lead)
+            for fig, basis in by_offset[offset]:
+                out.append(self._format_figure_markdown(fig, figure_captions, placement=basis))
+            last = offset
+        out.append(text[last:])
+        body = ''.join(out).rstrip('\n') + '\n'
+        if unplaced:
+            body += ("\n## Figures not matched to a place in the poster text\n\n"
+                     "These graphics have no printed figure number and their titles do not point to one section, "
+                     "so their descriptions are listed together.\n\n")
+            for fig in unplaced:
+                body += self._format_figure_markdown(fig, figure_captions, placement='unplaced')
+        return body
 
-        # Sort by position
-        content_items.sort(key=lambda x: x[0])
+    @staticmethod
+    def _figure_label(raw: Any) -> str:
+        """Readable label for a figure entry: "2A" -> "Figure 2A"; "Table 1" and "Unnumbered" stay as they are."""
+        label = re.sub(r'^figure\s+', '', str(raw if raw is not None else '?').strip(), flags=re.IGNORECASE) or '?'
+        if re.match(r'^\d{1,2}(?:[\s.\-(]?[A-Za-z0-9]{1,3}\)?)?$', label):
+            return f'Figure {label}'
+        return label
 
-        # Split text into segments between figures
-        # Find all figure mention positions in results_text
-        figure_mentions = []
-        for fig in figures:
-            fig_num_raw = fig.get('figure_number', '?')
-            fig_num = re.sub(r'^Figure\s+', '', str(fig_num_raw), flags=re.IGNORECASE)
+    def _format_figure_markdown(self, fig: Dict, figure_captions: Dict[str, str], *, _depth: int = 0,
+                                placement: str = 'caption') -> str:
+        """Format one figure's vision description as a block quote that sits inside the poster text.
 
-            patterns = [
-                rf'\bFig\.\s*{re.escape(fig_num)}\b',
-                rf'\bFigure\s+{re.escape(fig_num)}\b',
-                rf'\bFig\s+{re.escape(fig_num)}\b',
-            ]
+        The poster's own caption is already in the text just above, so it is not repeated. The quote
+        marks the block as the vision model's reading of the graphic, not the poster's wording.
+        `placement` says how the block was positioned: 'caption', 'section' or 'unplaced'."""
+        lines: List[str] = []
 
-            for pattern in patterns:
-                for match in re.finditer(pattern, results_text, re.IGNORECASE):
-                    figure_mentions.append({
-                        'fig_num': fig_num,
-                        'position': match.start(),
-                        'match_end': match.end()
-                    })
+        fig_num_raw = fig.get('figure_number') or fig.get('number') or '?'
+        label = self._figure_label(fig_num_raw)
+        fig_title = str(fig.get('title') or '').strip()
+        fig_desc = str(fig.get('description') or '').strip()
+        fig_type = fig.get('figure_type') or fig.get('type') or ''
+        if fig.get('unnumbered') is True and 'unnumbered' not in str(fig_type).lower():
+            fig_type = f"Unnumbered {fig_type}".strip()
+        key_findings = fig.get('key_findings') or []
+        if isinstance(key_findings, str):
+            key_findings = [key_findings]
+        stat_notes = str(fig.get('statistical_notes') or '').strip()
+        detailed = str(fig.get('detailed_analysis') or '').strip()
 
-        # Sort mentions by position
-        figure_mentions.sort(key=lambda x: x['position'])
-
-        # Build interleaved content
-        md_parts = []
-        last_pos = 0
-
-        for mention in figure_mentions:
-            fig_num = mention['fig_num']
-
-            # Add text before this figure mention
-            text_segment = results_text[last_pos:mention['position']].strip()
-            if text_segment:
-                md_parts.append(f"{text_segment}\n\n")
-
-            # Add the figure
-            fig = next((f for f in figures if re.sub(r'^Figure\s+', '', str(f.get('figure_number', '')), flags=re.IGNORECASE) == fig_num), None)
-            if fig:
-                md_parts.append(self._format_figure_markdown(fig, figure_captions))
-                md_parts.append("---\n\n")
-
-            # Move position forward past the figure mention
-            last_pos = mention['match_end']
-
-        # Add remaining text after last figure
-        remaining_text = results_text[last_pos:].strip()
-        if remaining_text:
-            md_parts.append(f"{remaining_text}\n\n")
-            md_parts.append("---\n\n")
-
-        # Handle figures not mentioned in text
-        mentioned_nums = [m['fig_num'] for m in figure_mentions]
-        unmentioned_figs = [
-            f for f in figures
-            if re.sub(r'^Figure\s+', '', str(f.get('figure_number', '')), flags=re.IGNORECASE) not in mentioned_nums
-        ]
-
-        if unmentioned_figs:
-            md_parts.append("### Additional Figures\n\n")
-            for fig in unmentioned_figs:
-                md_parts.append(self._format_figure_markdown(fig, figure_captions))
-                md_parts.append("---\n\n")
-
-        return ''.join(md_parts)
-
-    def _format_figure_markdown(self, fig: Dict, figure_captions: Dict[str, str]) -> str:
-        """Format a single figure as markdown
-
-        Args:
-            fig: Figure dictionary
-            figure_captions: Dictionary of extracted captions
-
-        Returns:
-            Formatted markdown string
-        """
-        md = []
-
-        fig_num_raw = fig.get('figure_number', '?')
-        # Extract just the number if Vision AI returned "Figure 1" instead of "1"
-        fig_num = re.sub(r'^Figure\s+', '', str(fig_num_raw), flags=re.IGNORECASE)
-        fig_title = fig.get('title', 'Untitled')
-        fig_desc = fig.get('description', '')
-        fig_type = fig.get('figure_type', 'Unknown')
-        key_findings = fig.get('key_findings', [])
-        stat_notes = fig.get('statistical_notes', '')
-        detailed = fig.get('detailed_analysis', '')
-
-        # Figure header with anchor
-        md.append(f"<a name=\"figure-{fig_num}\"></a>\n")
-        md.append(f"### Figure {fig_num}: {fig_title}\n\n")
-
-        # Add OCR caption if different from Vision title
-        ocr_caption = figure_captions.get(str(fig_num), '')
-        if ocr_caption and ocr_caption.lower() != fig_title.lower():
-            md.append(f"**Caption from text**: {ocr_caption}\n\n")
-
-        md.append(f"**Type**: {fig_type}\n\n")
-        md.append(f"**Description**: {fig_desc}\n\n")
-
+        # A graphic with no printed number is headed by its title alone: "Unnumbered: ..." says nothing the note
+        # after it does not already say. The model sometimes writes that prefix into the title as well.
+        fig_title = re.sub(r'^\W*unnumbered\s*[:\-–]\s*', '', fig_title, flags=re.IGNORECASE)
+        if re.match(r'^\W*unnumbered\b', label, re.IGNORECASE) and fig_title:
+            head = f"**{fig_title}**"
+        else:
+            head = f"**{label}" + (f": {fig_title}" if fig_title else '') + '**'
+        note = {'section': ' (placed by section: no printed figure number)',
+                'unplaced': ' (no printed figure number)'}.get(placement, '')
+        lines.append(f"> **[Vision description]** {head}{note}")
+        if fig_type:
+            lines.append(f"> *{fig_type}*")
+        if fig_desc:
+            lines.append(">")
+            lines.append(f"> {fig_desc}")
         if key_findings:
-            md.append(f"**Key Findings**:\n")
-            for finding in key_findings:
-                md.append(f"- {finding}\n")
-            md.append("\n")
-
+            lines.append(">")
+            lines.append("> Key findings:")
+            lines.extend(f"> - {finding}" for finding in key_findings)
         if stat_notes:
-            md.append(f"**Statistical Notes**: {stat_notes}\n\n")
-
+            lines.append(">")
+            lines.append(f"> Statistics: {stat_notes}")
         if detailed:
-            md.append(f"**Detailed Analysis**:\n\n{detailed}\n\n")
+            rows = detailed.split('\n')
+            # The analysis often opens with its own "Figure 1A Analysis: ..." title (sometimes as a markdown
+            # heading), which only repeats the label written in the first line of this block.
+            while rows and (not rows[0].strip() or re.match(
+                    r'^[#*\s]*figure\s+\S+\s+(?:analysis|detailed analysis)\b', rows[0], re.IGNORECASE)):
+                rows = rows[1:]
+            if rows:
+                lines.append(">")
+                # The model writes markdown headings into its analysis ("## 1. Axes and units"). Left as headings
+                # they would read as sections of the poster, so they are turned into bold lines.
+                rows = [('**' + re.sub(r'^\s*#{1,6}\s*(.+?)\s*#*\s*$', r'\1', row).replace('**', '').strip() + '**')
+                        if re.match(r'^\s*#{1,6}\s', row) else row for row in rows]
+                lines.extend(f"> {row}" if row.strip() else ">" for row in rows)
+        md = ['\n'.join(lines) + '\n\n']
+
+        # Render nested panel analyses with the same parent labels used in scoring.
+        parsed = self._parse_figure_label(fig_num_raw)
+        parent = parsed[0] if parsed else None
+        excluded = (fig.get('unnumbered') is True or
+                    re.match(r'^(?:tables?\b|logos?\b|unnumbered\b|supplement(?:ary|al)?\b|suppl\.?\b|extended\s+data\b)',
+                             str(fig_num_raw), re.IGNORECASE) or
+                    re.match(r'^(?:tables?\b|logos?\b|unnumbered\b|supplement(?:ary|al)?\b|suppl\.?\b|extended\s+data\b)',
+                             str(fig_type), re.IGNORECASE))
+        if _depth < 20 and not excluded:
+            for key in ('panels', 'subfigures'):
+                nested = fig.get(key)
+                if isinstance(nested, dict):
+                    children = [dict(panel_label=label, **child) if 'panel_label' not in child
+                                else dict(child) for label, child in nested.items() if isinstance(child, dict)]
+                    children.extend({'panel_label': label, 'description': child}
+                                    for label, child in nested.items() if isinstance(child, str))
+                elif isinstance(nested, (list, tuple)):
+                    children = [dict(child) for child in nested if isinstance(child, dict)]
+                else:
+                    children = []
+                alphabetic_children = self._alphabetic_panel_children(children)
+                for child in children:
+                    child['figure_number'] = self._child_figure_label(child, parent,
+                                                                   alphabetic=alphabetic_children)
+                    md.append(self._format_figure_markdown(child, figure_captions, _depth=_depth + 1))
 
         return ''.join(md)
 
@@ -2755,23 +3076,23 @@ Output format:
         else:
             logger.info(f"✓ {len(figures)} figures analyzed (captions included from Stage 1)")
 
-        # STEP 4: Section extraction + Executive summary (combined)
-        logger.info("\n--- STEP 4: Sections & Executive Summary ---")
-        sections, executive_summary = self.extract_sections_and_summary(text, figures, structure)
-
-        # STEP 5: Quality assessment
-        logger.info("\n--- STEP 5: Quality Assessment ---")
-        quality_scores = self.calculate_quality_score(text, figures, sections, method)
+        # STEP 4: Quality assessment (the poster's own text is kept as it is: no section extraction)
+        logger.info("\n--- STEP 4: Quality Assessment ---")
+        quality_scores = self.calculate_quality_score(text, figures, {}, method)
         logger.info(f"✓ Quality score: {quality_scores['overall']}/10 - {quality_scores['assessment']}")
 
-        issues = self.validate_output_quality(text, figures, sections)
+        issues = self.validate_output_quality(text, figures, {})
         if issues:
             logger.warning("Quality issues detected:")
             for issue in issues:
                 logger.warning(f"  - {issue}")
 
-        # Check quality threshold - skip markdown generation if POOR or FAIR
-        if quality_scores['assessment'] in ['Poor - Consider manual review', 'Fair']:
+        # Check quality threshold - skip markdown generation if POOR or FAIR, unless the caller asked to keep them
+        if quality_scores['assessment'] in ['Poor - Consider manual review', 'Fair'] and self.keep_below_threshold:
+            logger.warning(f"⚠ Quality {quality_scores['assessment']} ({quality_scores['overall']}/10) is below the "
+                           f"threshold; keeping the poster because keep_below_threshold is on")
+            quality_scores = {**quality_scores, 'kept_below_threshold': True}
+        elif quality_scores['assessment'] in ['Poor - Consider manual review', 'Fair']:
             logger.warning(f"⚠ Quality {quality_scores['assessment']} - SKIPPING markdown generation")
             logger.warning(f"   Poster {poster_num} requires manual review or better extraction")
 
@@ -2788,8 +3109,8 @@ Output format:
 
             return False
 
-        # STEP 6: Generate markdown
-        logger.info("\n--- STEP 6: Markdown Generation ---")
+        # STEP 5: Generate markdown
+        logger.info("\n--- STEP 5: Markdown Generation ---")
         markdown = self.generate_markdown(
             poster_num=poster_num,
             metadata_row=metadata_row,
@@ -2798,7 +3119,6 @@ Output format:
             extraction_method=method,
             pdf_path=pdf_path,
             structure=structure,
-            executive_summary=executive_summary,
             quality_scores=quality_scores
         )
 
@@ -2955,6 +3275,9 @@ def main():
                        help='Process single PDF file (provide full path)')
     parser.add_argument('--ocr-dpi', type=int, default=200,
                        help='DPI for Tesseract OCR (default: 200, higher=better quality but slower)')
+    parser.add_argument('--keep-below-threshold', action='store_true',
+                       help='Write posters that score below the quality threshold too (their header says so). '
+                            'By default they are logged and not written.')
     parser.add_argument('--no-detailed-analysis', action='store_true',
                        help='Disable two-stage detailed figure analysis (faster but less detail)')
     parser.add_argument('--recursive', action='store_true',
@@ -3058,6 +3381,7 @@ def main():
             year=args.year,
             sheet=args.sheet,
             column_overrides=column_overrides if column_overrides else None,
+            keep_below_threshold=args.keep_below_threshold,
         )
 
         # Process

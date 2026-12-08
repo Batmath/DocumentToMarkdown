@@ -72,6 +72,20 @@ See [setup.md](setup.md) for complete installation instructions.
 - Tesseract OCR installed and accessible
 - `TESSDATA_PREFIX` configured (auto-detected in conda environments)
 
+**Optional: a gateway that serves models at `/model/{model}`.** By default the poster pipeline uses the same client as the other pipelines. If your endpoint is a gateway of that kind, `poster_gateway.py` can talk to it directly. The host name is not in the code; it is read from the environment:
+
+| Variable | Meaning |
+|----------|---------|
+| `POSTER_API_HOST` | The gateway's host name only, for example `gateway.example.org` (no scheme, port or path). Without it the route is never chosen automatically. |
+| `ANTHROPIC_BASE_URL` | In the default `auto` mode the route is used when this URL's host equals `POSTER_API_HOST`. |
+| `ANTHROPIC_API_KEY` | The key, sent in the header below. It is read from the environment and never stored. |
+| `VISION_MODEL` | The model name (required on this route). |
+| `POSTER_API_KEY_HEADER` | Header that carries the key (default `x-api-key`). |
+| `POSTER_API_TIMEOUT_SECONDS` | Timeout, at most 600 (default 300). |
+| `POSTER_API_ROUTING` | `auto` (default), `model` to force the route (it still needs `POSTER_API_HOST`), or `anthropic` to never use it. |
+
+If `POSTER_API_HOST` is not set, nothing changes: the pipeline uses the shared client, as before.
+
 ---
 
 ## Usage
@@ -241,27 +255,21 @@ Runs two operations concurrently via ThreadPoolExecutor:
 - **Stage 2 — Detailed Analysis (Parallel)**: Deep per-figure analysis with up to 5 concurrent API calls; extracts axis labels, statistical values, p-values, data series, color coding, legends
 - Fallback: If no figures detected in Stage 1, retries with more explicit prompt
 
-#### 7. Section Extraction + Executive Summary (Combined API Call)
-
-- Single API call extracts structured sections AND generates executive summary
-- Uses `---SUMMARY---` delimiter to split combined response
-- Sections: Abstract, Objective, Methods, Results, Conclusions
-- Executive summary: 2-3 sentence scientific prose
-- Robust fallback logic if sections are missing
-
-#### 8. Quality Assessment & Filtering
+#### 7. Quality Assessment & Filtering
 
 - Scores 4 dimensions on 0-10 scale (see [Quality Assessment](#processing-log--quality-assessment))
 - Applies penalties for template contamination and figure-caption mismatches
 - Only generates markdown for GOOD (≥5.5) or EXCELLENT (≥8.0) quality
 - FAIR/POOR posters logged but not saved
+- There is no section-extraction step: a poster is not a paper, so its text is not cut into Abstract/Methods/Results/Conclusions
 
-#### 9. Markdown Generation
+#### 8. Markdown Generation
 
-- Structured format with YAML frontmatter (quality scores included)
-- Sections organized by reading order
-- Figures interleaved with detailed analysis
-- Full extracted text in collapsible details block
+- YAML frontmatter, then the title, poster number, authors and affiliation
+- The poster's own text, **once and unchanged**, in reading order, with its own headings
+- Each figure's vision description is inserted right after that figure's caption block, as a quoted block marked `[Vision description]` so the poster's words and the model's words stay distinct
+- A figure with a printed number goes after that figure's caption; one without goes under the poster section whose wording its title shares; anything that matches neither is listed once at the end under its own heading. No description is dropped
+- A short footer states the extraction method, model and quality score
 
 ---
 
@@ -341,78 +349,42 @@ quality_assessment: Excellent
 
 ---
 
-## Executive Summary
+## BACKGROUND
 
-AI-generated 2-3 sentence summary capturing the research question,
-approach, and key findings...
+The poster's own text, exactly as it reads on the poster, under the poster's own heading...
 
----
+## RESULTS
 
-## Abstract
+**Figure 1.** The poster's own caption for the figure, with its panel list...
 
-Full abstract text extracted from poster...
+> **[Vision description]** **Figure 1A: Dose-response of compound X in cell line Y**
+> *Line plot (dose-response curve)*
+>
+> What the graphic shows...
+>
+> Key findings:
+> - First major finding from the figure
+>
+> Statistics: p<0.001, n=50 per group
+>
+> Detailed analysis: axis labels, data series, statistical values, legend...
 
----
+> **[Vision description]** **Figure 1B: ...**
 
-## Methods
+**Figure 2.** The next caption, followed by its own vision description...
 
-Methodology section extracted with proper structure...
+## CONCLUSIONS
 
----
-
-## Results
-
-### Figure 1: Experimental workflow diagram
-
-**Caption from text**: Complete caption extracted via Vision AI
-**Type**: Workflow diagram
-**Description**: Detailed description of what the figure shows...
-**Key Findings**:
-- First major finding from the figure
-- Second important observation
-
-**Statistical Notes**: p<0.001, n=50 per group
-
-**Detailed Analysis**:
-Axis labels, data series, statistical values...
+The poster's own conclusion text...
 
 ---
 
-## Conclusions
+*Text read from the poster and put in reading order by the vision model; the quoted "Vision description" blocks are the model's reading of each graphic, not the poster's wording.*
 
-Conclusion section text...
-
----
-
-## Quality Assessment
-
-**Overall Quality**: 8.5/10 - Excellent
-**Component Scores**:
-- Text Extraction: 9.2/10
-- Figure Analysis: 9.0/10
-- Structure Parsing: 7.5/10
-- Caption Quality: 8.0/10
-
-**Quality Issues Detected**: None
-
----
-
-## Full Extracted Text
-<details>
-<summary>Click to expand full text</summary>
-Complete extracted text for reference...
-</details>
-
----
-
-## Processing Metadata
-- **Extraction Method**: native_vision_enhanced
-- **Vision Model**: claude-sonnet-5-5
-- **Number of Figures**: 5
-  - With detailed analysis: 5
-- **Text Length**: 8,432 characters, 1,245 words
-- **Processing Date**: 2026-04-21 14:23:15
+*extraction: native_vision_enhanced | model: claude-sonnet-5-5 | figures described: 5 numbered | quality: 8.5/10 (Excellent) | processed: 2026-04-21*
 ```
+
+The headings above (`BACKGROUND`, `RESULTS`, ...) are whatever the poster itself uses; they are not a fixed template and differ from poster to poster. Posters whose graphics have no printed figure number get their descriptions under the poster section the graphic belongs to, marked "placed by section"; any that cannot be tied to a section are listed together at the end under *Figures not matched to a place in the poster text*.
 
 ---
 
@@ -475,7 +447,7 @@ TIMESTAMP            POSTER_NUM  QUALITY_SCORE  ASSESSMENT                      
 |-----------|--------|------------------|------------|
 | Text Extraction | 0.25 | Length, coherence, low fragmentation | >10K chars, low tiny-word ratio |
 | Figure Analysis | 0.35 | Figure count, detail level, key findings | 7+ figures with detailed analysis |
-| Structure Parsing | 0.25 | Core sections present (Methods, Results, Conclusions) | All core + optional sections |
+| Structure Parsing | 0.25 | Text organised under at least 3 headings (4 pts); share of figure descriptions that can be placed by caption or section instead of listed at the end (6 pts) | Headed text and every figure placed |
 | Caption Quality | 0.15 | Clean captions without template contamination | All captions clean |
 
 ### Quality Penalties
@@ -484,15 +456,22 @@ TIMESTAMP            POSTER_NUM  QUALITY_SCORE  ASSESSMENT                      
 |---------|--------|---------|
 | Template contamination | -0.5 per artifact | Genigraphics, PowerPoint tips detected |
 | Template cap | -2.0 max | Multiple template artifacts |
-| Figure-caption mismatch | -0.5 per mismatch | Missing or extra figures vs text captions (tolerance ±1) |
+| Figure-caption mismatch | -0.5 per mismatch | Missing figure/panel units or unmentioned numbered figures (one mismatch tolerated) |
 | Figure-caption mismatch cap | -2.0 max | Consistency penalty capped to prevent excessive point loss |
 | Caption artifacts | -2.0 per contaminated | Template text found in figure captions |
+
+Figure consistency compares numbered figure/panel identities, not raw analysis
+entries against main captions. Named panels replace their parent as counting
+units; nonconsecutive labels are preserved and duplicates do not inflate counts.
+Unnumbered graphics and standalone tables are not extra numbered figures. Logs
+and Markdown report these counts separately. Weights, bonuses and penalty limits
+are unchanged.
 
 ### Quality Thresholds
 
 - **Excellent** (8-10): Comprehensive extraction, rich figure analysis, no issues → **Markdown generated**
 - **Good** (5.5-8): High quality, minor issues → **Markdown generated**
-- **Fair** (4-5.5): Partial extraction, incomplete sections → **Skipped, logged for review**
+- **Fair** (4-5.5): Partial extraction, figures missing or not placeable → **Skipped, logged for review**
 - **Poor** (<4): Major extraction failures → **Skipped, manual review required**
 
 ### Status Values

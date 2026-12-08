@@ -2,7 +2,7 @@
 
 Automated extraction and analysis of scientific conference talk slides (PDF screenshots) using AI-powered vision processing. Converts multi-slide presentation PDFs into structured, searchable markdown with comprehensive slide content extraction, executive summaries, and metadata integration.
 
-**Powered by Claude Vision AI (newest Sonnet on your endpoint)** with OCR pre-pass for high-accuracy text extraction from slide screenshots.
+**Powered by Claude Vision AI (newest Sonnet on your endpoint)**: every slide is read by the model, one call per slide, with an optional OCR pre-pass as a reference where Tesseract is installed.
 
 ---
 
@@ -33,14 +33,14 @@ Automated extraction and analysis of scientific conference talk slides (PDF scre
 # 1. Activate environment
 conda activate ds_env
 
-# 2. Process all talks (uses default paths)
-python talk_pipeline.py
+# 2. Process all talks in a folder (no abstracts workbook needed)
+python talk_pipeline.py --input "C:\path\to\talks" --output "output_talks"
 
 # 3. Process a single talk
-python talk_pipeline.py --single "path/to/06_ED03_M.Moor_Towards reliable medical AI.pdf"
+python talk_pipeline.py --single "path/to/06_ED03_J.Doe_Title of the talk.pdf"
 
-# 4. Custom paths
-python talk_pipeline.py --talks "C:\path\to\talks" --metadata "test_poster\AACR2026_Abstracts.xlsx" --output "output_talks"
+# 4. With the abstracts workbook (adds the abstract, session title and abstract number when a talk matches one)
+python talk_pipeline.py --talks "C:\path\to\talks" --metadata "AACR2026_Abstracts.xlsx" --output "output_talks"
 
 # 5. Reprocess all (ignore previously generated files)
 python talk_pipeline.py --no-skip
@@ -76,7 +76,7 @@ python talk_pipeline.py [OPTIONS]
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--input` / `--talks` | *(required)* | Folder containing talk PDFs |
-| `--metadata` | `test_poster\AACR2026_Abstracts.xlsx` | Excel file with abstract metadata |
+| `--metadata` | *(none)* | Optional Excel file with abstract metadata. A path that does not exist is ignored with a warning |
 | `--output` | `output_talks` | Output directory for markdown files |
 | `--single` | *(none)* | Process a single PDF file only |
 | `--recursive` | `False` | Recursively search subfolders for PDF files |
@@ -91,7 +91,7 @@ from talk_pipeline import TalkPipeline
 
 pipeline = TalkPipeline(
     talks_folder="path/to/talks",
-    metadata_excel="path/to/AACR2026_Abstracts.xlsx",
+    metadata_excel=None,   # or "path/to/AACR2026_Abstracts.xlsx"; optional
     output_dir="output_talks",
     recursive=False,
     naming="default"
@@ -123,45 +123,44 @@ pipeline.process_all_talks(skip_existing=False)
 
 ## Pipeline Architecture
 
-The pipeline handles multi-slide presentation PDFs where each page is a screenshot image (no extractable text). It uses a batch Vision AI approach with OCR support.
+The pipeline handles multi-slide presentation PDFs where each page is a screenshot image (no extractable text). Every slide is read by the vision model in its own call, and the slide's number is its page number.
 
 ### Processing Stages
 
 #### 1. Filename Parsing & Metadata Matching
 
-- Parses structured filename: `NN_SESSION_Speaker_Title.pdf`
+- Parses structured filename: `NN_SESSION_Speaker_Title.pdf`. This is only a fallback and the source of the session code: the title and speaker in the file are read from the first slides
 - Extracts talk number, session code, speaker name, title
-- Matches to abstract in Excel by speaker last name + title keyword similarity
+- If a workbook was given, matches to abstract in Excel by speaker last name + title keyword similarity
 - 44 of 77 AACR 2026 talks have matching abstracts (minisymposia oral presentations)
 - 33 talks are invited/plenary speakers without submitted abstracts — processed from slides only
 
-#### 2. PDF-to-Image Conversion
+#### 2. Slide Rendering
 
-- Renders each slide page at 150 DPI using PyMuPDF
-- Produces landscape images (~1754x1241 px per slide)
-- Handles talks with 13-40+ slides
+- Renders each slide page at 150 DPI using PyMuPDF (at half that if a page is too large to render)
+- Trims a black frame or white margin around the slide (recordings and photographs of screens), so the model reads it at a higher effective resolution
+- Handles talks with 13-70 slides
 
-#### 3. OCR Pre-Pass (RAG Context)
+#### 3. OCR Pre-Pass (optional reference)
 
-- Runs Tesseract OCR on all slide images before Vision AI
-- Extracts text as reference context (typically 200-400 chars per slide)
-- Passed alongside images to Vision AI for verification and correction
-- OCR text may contain errors — Vision AI uses it as a guide, not ground truth
+- Where Tesseract is installed, runs OCR on each slide and passes the text to the model as a reference, to be checked against the image
+- Where it is not, this step is skipped and the slides are read from the image alone
+- OCR text may contain errors: the model uses it as a guide, not ground truth
 
-#### 4. Batch Vision AI Slide Extraction (Core)
+#### 4. Slide Reading and Header (Core)
 
-- Pre-encodes all slide images to base64 JPEG (max 1568px dimension)
-- Processes slides in batches of 5 per API call
-- Batches run concurrently (up to 5 simultaneous API calls)
-- Each batch includes: slide images + OCR reference text per slide
-- Output per slide: text content, visual elements, key point summary
-- Format: `## Slide N: [Title/Topic]` with structured subsections
+- One model call per slide, 4 slides of a talk at a time; the results are put back in page order, so slide N is always page N
+- Each slide gives, in this order: its **text content** as printed, a detailed **vision description** if the slide shows a figure, chart, photo or diagram (axes, series, values, statistics, conclusion), and one **key point** sentence
+- The text content is complete (every bullet, label, legend entry, footnote and every number printed on a chart, such as axis ticks, bar values, n= and p-values) and is grouped the way the slide groups it ("Green circles: ...", "Top left panel, y-axis ticks: ..."). It is asked not to describe shapes or position in sentences
+- Text hidden by a webcam or glare is marked `[hidden]`, not completed from guesswork
+- A call that fails is tried again after 10, 30 and 90 seconds; a reply that is cut off is retried with a larger output limit. A slide that still cannot be read is named in the file and listed in the front matter (`slides_not_fully_read`), never dropped
+- The header (title, speaker(s), affiliation, event) is read by a separate call from the first 3 slides, widening to the first 8 when those give neither a title nor a speaker
 
 #### 5. Executive Summary & Key Takeaways (Single API Call)
 
-- Sends full extracted slide content + abstract (if available) to Vision AI
-- Smart content truncation: if content exceeds 40K chars, truncates at `## Slide N` boundaries (preserves complete slides)
-- Generates both outputs in one API call to eliminate redundant token consumption
+- Sends the text, key point and figure description of **every** slide + abstract (if available) to Vision AI
+- A talk whose slides exceed 40K chars is cut into parts at slide boundaries; each part is condensed to notes (every number, name and result kept) and the summary is written from the notes of the whole talk. No slide is left out of the summary
+- Generates both outputs in one API call
 - **Executive summary**: 3-5 paragraph scientific prose covering research question, methods, key results, implications
 - **Key takeaways**: 4-7 bullet points focusing on novel results, clinical implications, methodological advances
 
@@ -174,21 +173,22 @@ The pipeline handles multi-slide presentation PDFs where each page is a screensh
 #### 7. Markdown Generation
 
 - Structured format with YAML frontmatter (quality scores included)
-- Slide-by-slide content with visual element descriptions
-- Executive summary + abstract (if available) + key takeaways
+- Header (title, speaker(s), affiliation, event, session), then the executive summary, the abstract (if available), one section per slide, and the key takeaways
+- If the slides state no title, the heading is the file name and the file says so; the same for the speaker
 
 ---
 
 ## Key Features
 
-### Vision AI with OCR Support
-- **OCR pre-pass**: Tesseract extracts reference text from slide screenshots
-- **Batch processing**: 5 slides per API call for efficiency
-- **RAG-enhanced**: OCR text guides Vision AI for accurate extraction
-- **Error correction**: Vision AI corrects OCR mistakes against visual content
+### Vision AI per Slide
+- **One call per slide**: a failed or cut-off slide is retried alone and flagged, and does not take other slides down with it
+- **Page-order numbering**: slide numbers come from the page index, not from the model
+- **Figures described separately**: text and figure description are separate parts of each slide
+- **Optional OCR reference**: used where Tesseract is installed
 
 ### Intelligent Metadata Matching
 - **Speaker-based matching**: Finds abstracts by speaker last name + title keywords
+- **Optional**: the workbook is not required; without it every talk is processed from its slides
 - **Graceful degradation**: Talks without abstracts proceed with slide-only extraction
 - **Rich metadata**: Session title, start time, abstract URL, authors, affiliations
 
@@ -207,8 +207,8 @@ The pipeline handles multi-slide presentation PDFs where each page is a screensh
 
 ```
 output_talks/
-├── talk_06_ED03_Moor_towards_reliable_medical_ai.md
-├── talk_52_MSMCB0701_Boija_oral_smallmolecule_condensate_modulator_cmod.md
+├── talk_06_ED03_Doe_title_of_the_talk.md
+├── talk_52_MSMCB0701_Roe_title_of_another_talk.md
 ├── processing_log.txt
 └── ...
 ```
@@ -226,8 +226,8 @@ talk_{NUMBER}_{SESSION}_{Speaker}_{title_slug}.md
 talk_number: 06
 session_code: ED03
 session_title: "AI and Foundation Models in Medicine"
-speaker: "M. Moor"
-title: "Towards reliable medical AI"
+speaker: "J. Doe"
+title: "Title of the talk"
 num_slides: 13
 abstract_number: 12345
 abstract_url: "https://www.abstractsonline.com/..."
@@ -238,13 +238,20 @@ quality_overall: 8.4/10
 quality_assessment: Excellent
 ---
 
-# Towards reliable medical AI
+# Example talk title: a subtitle
 
-**Speaker**: M. Moor
+**Speaker(s)**: Jane Doe, MD
+
+**Affiliation(s)**: Example Institute
+
+**Event**: Example Meeting, April 17 2026
+
 **Session**: ED03 — AI and Foundation Models in Medicine
+(or "ED03 (session code from the file name; no session title available)" without a workbook)
 
-**Authors**: Michael Moor, MD, PhD (if abstract matched)
-**Affiliations**: ETH Zurich (if abstract matched)
+**Authors (abstract)**: (only if an abstract matched)
+
+**Slides**: 13
 
 ---
 
@@ -263,19 +270,28 @@ Published abstract text from AACR (if matched from Excel metadata)...
 
 ## Slide Content
 
-## Slide 1: Title Slide
-**Text content**: ETH Zurich, DBSSE, Towards reliable medical AI...
-**Visual elements**: Background image, university logos, presenter info
-**Key point**: Introduction of the talk topic and presenter
+### Slide 1
 
----
+**Text content**:
 
-## Slide 2: Healthcare AI Vision
-**Text content**: "...it could change healthcare as we know it"
-- Integrate multi-modal data
-- Earlier & more comprehensive diagnosis
-**Visual elements**: Flow diagram showing patient data pipeline...
-**Key point**: Medical AI can transform healthcare through multimodal integration
+Title: Example talk title: a subtitle
+Speaker: Jane Doe, MD
+
+**Key point**: Opens the talk on its subject.
+
+### Slide 2
+
+**Text content**:
+
+Title: Example slide title
+- First bullet
+- Second bullet
+
+> **[Vision description]**
+>
+> A schematic drawn as a horizontal timeline... (only for a slide that shows a figure, chart or image)
+
+**Key point**: One sentence on what the slide communicates.
 
 [... additional slides ...]
 
@@ -308,6 +324,8 @@ The Excel file should be `AACR2026_Abstracts.xlsx` with a sheet named `Sheet1` c
 | `Start` | Presentation start time |
 | `AbstractUrl` | Link to online abstract |
 
+The workbook is optional. Without it the abstract, session title, abstract number and start time are simply left out.
+
 **Matching logic**: The pipeline searches `Abstract Authors` for the speaker's last name, then ranks matches by title keyword overlap (minimum score of 2 required).
 
 ---
@@ -320,9 +338,9 @@ After processing, check `output_talks/processing_log.txt`:
 
 ```
 TIMESTAMP           TALK_NUM  SESSION     SPEAKER  SLIDES  OCR_CHARS  CONTENT_CHARS  SUMMARY_CHARS  ABSTRACT_MATCH  QUALITY  ASSESSMENT  STATUS
-2026-04-29 15:23:09 06        ED03        Moor     13      3460       17355          4122           No              8.4      Excellent   SAVED
-2026-04-29 15:30:15 52        MSMCB0701   Boija    18      4820       33689          3382           Yes             9.1      Excellent   SAVED
-2026-04-29 15:35:00 01        ED54        Shain    16      0          0              0              No                                   FAILED_EXTRACTION
+2026-04-29 15:23:09 06        ED03        Doe      13      3460       17355          4122           No              8.4      Excellent   SAVED
+2026-04-29 15:30:15 52        MSMCB0701   Roe      18      4820       33689          3382           Yes             9.1      Excellent   SAVED
+2026-04-29 15:35:00 01        ED54        Poe      16      0          0              0              No                                   FAILED_EXTRACTION
 ```
 
 ### Quality Dimensions
@@ -330,9 +348,9 @@ TIMESTAMP           TALK_NUM  SESSION     SPEAKER  SLIDES  OCR_CHARS  CONTENT_CH
 | Dimension | Weight | What it Measures | Score 10 = |
 |-----------|--------|------------------|------------|
 | Content Coverage | 0.30 | Chars extracted per slide | >= 800 chars/slide |
-| OCR Support | 0.15 | OCR text available as ratio of final content | ~67% ratio |
+| OCR Support | 0.15 | OCR text available as ratio of final content (left out, and the other weights scaled up, when OCR did not run) | ~67% ratio |
 | Summary Quality | 0.25 | Executive summary length + takeaway count | 3000+ chars + 5 takeaways |
-| Slide Coverage | 0.20 | % of slides with `## Slide N` headers in output | 100% coverage |
+| Slide Coverage | 0.20 | % of slides that were read completely (a slide that failed or was cut off does not count) | 100% coverage |
 | Abstract Enrichment | 0.10 | Whether abstract metadata was matched | Yes = 10, No = 5 |
 
 ### Quality Thresholds
@@ -345,8 +363,9 @@ TIMESTAMP           TALK_NUM  SESSION     SPEAKER  SLIDES  OCR_CHARS  CONTENT_CH
 ### Status Values
 
 - `SAVED`: Successfully processed and markdown generated
-- `FAILED_CONVERSION`: Could not convert PDF to images
-- `FAILED_EXTRACTION`: Vision AI returned no content
+- `SAVED_INCOMPLETE`: Markdown generated, but some slides could not be fully read (listed in the front matter)
+- `FAILED_CONVERSION`: Could not open the PDF or it has no pages
+- `FAILED_EXTRACTION`: No slide could be read
 
 ---
 
@@ -354,30 +373,28 @@ TIMESTAMP           TALK_NUM  SESSION     SPEAKER  SLIDES  OCR_CHARS  CONTENT_CH
 
 ### Processing Time
 
-- **Single talk** (13 slides): ~1.5 minutes (with concurrent batches)
-- **Single talk** (30+ slides): ~3-4 minutes
-- **Full batch** (77 talks): ~3-4 hours estimated
-- **OCR overhead**: ~5 seconds per talk (negligible)
-- **Concurrency speedup**: ~2.5-3x faster than sequential batch processing
+Typical times, without OCR (Tesseract not installed):
+
+- **A short talk (about 15 slides)**: under a minute
+- **A medium talk (about 20 slides)**: a few minutes
+- **A long talk (30 to 45 slides)**: a few minutes to five minutes
+- The time grows with the number of slides (one call per slide, 4 at a time within a talk), and with how busy the model service is: the same talk is slower when other talks run alongside it
 
 ### API Usage
 
-Each talk makes approximately:
-- 3-8 API calls for batch slide extraction (5 slides per call, max 8192 output tokens each)
-- 1 API call for executive summary + key takeaways combined (max 3072 output tokens)
+Each talk makes:
+- one call per slide (one image, up to 8192 output tokens, usually far fewer)
+- one call for the header (the first 3 slides, or 8 when those give no title or speaker; 1 to 2 calls)
+- one call for the executive summary + key takeaways combined; a talk whose slide text exceeds 40K characters adds one condensing call per 40K characters before it
 
-**Total per talk**: ~4-9 API calls, ~18K-35K tokens (varies by slide count)
-
-**Full batch estimate**: ~400-600 API calls for all 77 talks
+**Total per talk**: slides + 2 to 4 calls. A 40-slide talk is about 42 calls.
 
 ### Optimization Features
 
 - **Cached API client**: Single Anthropic client instance reused across all calls
-- **Pre-encoded images**: All slides encoded to base64 before threading (PIL thread-safety)
-- **Concurrent batches**: Up to 5 simultaneous API calls (~2.5x speedup over sequential)
-- **Batch processing**: 5 slides per API call (5x fewer calls than per-slide)
+- **Concurrent slides**: 4 slides of a talk are read at the same time; each slide is rendered and encoded inside its own call
 - **Combined summary call**: Executive summary + key takeaways in one API call (saves 1 call per talk)
-- **Smart content truncation**: Truncates at `## Slide N` boundaries, not arbitrary char positions
+- **Whole-talk summary**: a long talk is condensed in parts at slide boundaries, so the summary covers every slide
 - **Image resizing**: Max 1568px dimension reduces API payload size
 - **JPEG quality 85**: Balances image size and readability
 - **Cached existing files**: Output directory scanned once at startup

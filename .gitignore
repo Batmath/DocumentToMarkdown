@@ -86,3 +86,44 @@ api_cache/
 # Claude project files
 .claude/
 CLAUDE.md
+
+# Poster pipeline: local evaluation material, not part of the pipeline
+# (test posters and their generated markdown, evaluation notes, local evaluation scripts).
+# Unit tests in tests/ are tracked; scripts that evaluate against the document collection are not.
+examples/
+POSTER_PIPELINE_FINDINGS.md
+conversation-export.md
+scripts/*eval*.py
+scripts/*validation*.py
+All_Selected_Posters/
+All_Selected_Posters_split/
+conferences_mygpt/
+knowledge_base/
+posters/
+poster_out/
+poster_*_debug/
+
+# Ingested documents and everything generated from them: never part of the repository.
+# The pipelines write their markdown into a folder the user chooses, so these patterns match by name wherever the file lands.
+# (The README*.md and setup.md files are documentation and stay tracked: none of the patterns below matches them.)
+talks/
+talk_markdown/
+talk_*.md
+poster_*.md
+processing_log.txt
+**/INDEX.md
+*_issues.md
+ledger/
+superseded/
+*.ipynb_checkpoints
+# Ingested source documents of any kind
+*.docx
+*.doc
+*.ppt
+*.msg
+*.eml
+*.csv
+*.tsv
+
+# Posit project files
+.posit/

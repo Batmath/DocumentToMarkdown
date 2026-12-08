@@ -85,6 +85,27 @@ See [setup.md](setup.md) for complete installation instructions.
 
 The route is never chosen by the URL alone: with `POSTER_API_ROUTING` unset, the pipeline uses the shared client whatever `ANTHROPIC_BASE_URL` says, so a missing setting cannot send your key to a different server.
 
+**Turning the route on.** If your `ANTHROPIC_BASE_URL` already points at the gateway, the one thing to add is:
+
+```
+POSTER_API_ROUTING=model
+```
+
+Together with `VISION_MODEL` and `ANTHROPIC_API_KEY` (this route sends an API key; a bearer token is not used). The pipelines read these from the **process environment**; no `.env` file is read by the code, so set them in the way your shell or tool loads its environment:
+
+```bash
+# bash / zsh, for the current session
+export POSTER_API_ROUTING=model
+```
+```powershell
+# PowerShell, kept for your user (open a new terminal afterwards)
+[Environment]::SetEnvironmentVariable("POSTER_API_ROUTING", "model", "User")
+```
+
+If you keep your settings in a `.env` file, it only has an effect when something loads it into the environment before the pipeline starts (for example your shell, your IDE's run configuration or a tool such as `dotenv run`). Note that the credential loader (`.anthropic-credentials.toml` and the Windows registry fallback) only supplies `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_API_KEY`, so `POSTER_API_ROUTING` and `VISION_MODEL` are not taken from there.
+
+The settings are checked when the poster pipeline creates its client, before any slide or page is sent, so a wrong or missing value stops the run at the start with a message that names the variable to fix. They are fixed from that moment: changing them while a run is going makes the next call fail with "configuration changed; start a new session", so set them before starting.
+
 ---
 
 ## Usage

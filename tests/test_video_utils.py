@@ -445,7 +445,7 @@ def test_notes_and_slide_pdfs_go_to_two_trees_and_old_sessions_move_over(tmp_pat
         (old / f).write_text('x')
     out, work = vp.session_dirs(vp.input_path / 'Day1' / 'Session A.mp4')
     assert out == vp.output_dir / 'notes' / 'Day1' / 'Session A'
-    assert sorted(p.name for p in out.iterdir()) == ['00_Session_Overview.md', '01_X_Talk.md', 'transcript.md']
+    assert sorted(p.name for p in out.iterdir()) == ['00_Session_Overview.md', '01_X_Talk.md', 'Session_A_transcript.md']
     assert [p.name for p in vp.pdf_dir(out).iterdir()] == ['01_X_Talk.pdf']
     assert vp.pdf_dir(out) == vp.output_dir / 'slides' / 'Day1' / 'Session A'
     assert not (vp.output_dir / 'Day1').exists() and vp.slides_folder(out) == 'Day1/Session A'
@@ -458,3 +458,16 @@ def test_a_loosely_quoted_claim_is_located_in_the_note():
     assert V.locate('Repeated weekly dosing of BNT142 was feasible in both mice and non-human primates', texts) == \
         'Repeated dosing was feasible in mice and non-human primates.'
     assert V.locate('an unrelated statement about weather forecasts', texts) == ''
+
+
+def test_transcript_is_named_after_the_session_and_old_names_are_renamed(tmp_path):
+    from video_pipeline import VideoPipeline
+    assert VideoPipeline.transcript_filename('PPT-008 The rise of biotech in APAC - Tony Mok') == \
+        'PPT-008_The_rise_of_biotech_in_APAC_Tony_Mok_transcript.md'
+    assert VideoPipeline.transcript_filename('Plenary Session 4 ADCs') == 'Plenary_Session_4_ADCs_transcript.md'
+    vp = VideoPipeline.__new__(VideoPipeline)
+    (tmp_path / 'transcript.md').write_text('t')
+    (tmp_path / '01_X.md').write_text('Notes (transcript.md in this folder), not exact.')
+    vp._rename_transcript(tmp_path, 'Plenary Session 4 ADCs')
+    assert not (tmp_path / 'transcript.md').exists() and (tmp_path / 'Plenary_Session_4_ADCs_transcript.md').read_text() == 't'
+    assert (tmp_path / '01_X.md').read_text() == 'Notes (Plenary_Session_4_ADCs_transcript.md in this folder), not exact.'

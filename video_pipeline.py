@@ -404,7 +404,20 @@ SECTION 2: Key Takeaways: 4 to 7 markdown bullets ("- "), one sentence each, eac
                         d.rmdir()
                     except OSError:   # a synced folder (OneDrive) or an open editor can hold it for a while; it is empty
                         logger.info(f"        could not remove the empty folder {d} yet; it can be deleted later")
+        self._rename_transcript(out, video.stem)
         return out, work
+
+    def _rename_transcript(self, out: Path, session: str) -> None:
+        """A session written before the transcript carried the session's name: its transcript.md is renamed, and the notes that
+        name it are updated (no model call; the notes are otherwise unchanged)."""
+        old, new = out / 'transcript.md', out / self.transcript_filename(session)
+        if not old.exists() or new.exists():
+            return
+        old.replace(new)
+        for note in out.glob('[0-9][0-9]_*.md'):
+            text = note.read_text(encoding='utf-8')
+            if '(transcript.md in this folder)' in text:
+                note.write_text(text.replace('(transcript.md in this folder)', f'({new.name} in this folder)'), encoding='utf-8')
 
     def pdf_dir(self, out: Path) -> Path:
         """The slides folder matching a notes folder (same Day and session sub-folders under slides/)."""
@@ -637,9 +650,16 @@ SECTION 2: Key Takeaways: 4 to 7 markdown bullets ("- "), one sentence each, eac
             para.append(s['text'])
         if para:
             lines.append(' '.join(para) + '\n')
-        path = out / 'transcript.md'
+        path = out / self.transcript_filename(title)
         path.write_text(no_dashes('\n'.join(lines)), encoding='utf-8')
+        (out / 'transcript.md').unlink(missing_ok=True)       # the name before the session name was put in it
         return path
+
+    @staticmethod
+    def transcript_filename(session: str) -> str:
+        """The transcript's file name: the session's name (the video's), words joined by underscores, then "_transcript.md"."""
+        words = [w for w in re.sub(r'[^\w\s-]', '', session).split() if w.strip('-')]
+        return sanitize_filename('_'.join(words), 150) + '_transcript.md'
 
     # ── stage 5: talks ───────────────────────────────────────────────────────────────────────
     def stage_talks(self, video: Path, out: Path, work: Path, slides: List[vu.SlideSegment], ocr: List[str], segments: List[Dict[str, Any]],
@@ -1475,7 +1495,7 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
             body += ['## Key Takeaways\n', takeaways + '\n', '---\n']
         body.append("*Slides were taken from the session recording; slide text and figure descriptions are read by a vision model. "
                     "\"What was said\", the introduction and the Q&A are model summaries of an automatic local transcript "
-                    "(transcript.md in this folder), not the speaker's exact words.*\n")
+                    f"({self.transcript_filename(video.stem)} in this folder), not the speaker's exact words.*\n")
         body_text = no_dashes('\n'.join(body))
 
         heard = vu.confidence(segments, start, end)

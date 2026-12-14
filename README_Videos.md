@@ -9,7 +9,7 @@ conference SharePoint):
 
 ```
 output_videos/
-  notes/<Day>/<Session>/    00_Session_Overview.md, the talk notes, the panel note, transcript.md
+  notes/<Day>/<Session>/    00_Session_Overview.md, the talk notes, the panel note, <Session_Name>_transcript.md
   slides/<Day>/<Session>/   the talk PDFs
   _work/<Day>/<Session>/    the cache
 ```
@@ -37,7 +37,9 @@ And per session:
 - **`NN_Panel_discussion_<session>.md`** (only when the session has a panel): the panelists with their affiliation, their talk and its
   note's file name, and a few sentences on it, so the discussion reads on its own; a summary of the discussion; every question with who asked and who
   answered.
-- **`transcript.md`**: the full transcript with a time stamp about every 30 seconds.
+- **`<Session_Name>_transcript.md`** (for example `Plenary_Session_4_ADCs_transcript.md`): the full transcript with a time stamp about
+  every 30 seconds. The name is the video's, words joined by underscores. A session that has the older `transcript.md` is renamed, and the
+  talk notes that name it are updated, the next time the pipeline sees it.
 
 Everything else (talk segmentation, slide readings, transcripts, voice prints, the note checks, contact sheets) stays in the work cache
 (`output_videos/_work/<Day>/<session>/`), so a session's notes folder holds only the notes and the transcript, and its slides folder

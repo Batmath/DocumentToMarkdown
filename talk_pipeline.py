@@ -40,7 +40,7 @@ class TalkPipeline:
     SLIDE_WORKERS = 4                   # slides of one talk read at the same time (one model call per slide)
     RENDER_DPI = 150
     MAX_IMAGE_DIMENSION = 1568
-    SLIDE_MAX_TOKENS_STEPS = (2048, 4096, 8192)    # output limits tried in turn when a slide's reply is cut off
+    SLIDE_MAX_TOKENS_STEPS = (8192, 16384)         # output limits tried in turn when a slide's reply is cut off (only the tokens used are billed)
     HEADER_MAX_TOKENS_STEPS = (1024, 2048)
     HEADER_SLIDES = 3                   # the title and the speaker are read from the first slides ...
     HEADER_SLIDES_WIDE = 8              # ... and, when those give neither, from this many

@@ -201,6 +201,15 @@ class TestReadSlides:
         pipeline.read_slides(pdf, 5)
         assert pipeline._client.calls == 5
 
+    def test_a_slide_is_asked_for_with_a_high_first_limit_and_at_most_one_larger_second_limit(self, pipeline, tmp_path):
+        """Only the tokens a reply uses are billed, not the limit: a slide that needs 3000 tokens must not first be cut off at 2048."""
+        steps = TalkPipeline.SLIDE_MAX_TOKENS_STEPS
+        assert 1 <= len(steps) <= 2 and steps[0] >= 8192 and list(steps) == sorted(set(steps))
+        limits = []
+        pipeline._client = FakeClient(fn=lambda **kw: (limits.append(kw["max_tokens"]), reply(SLIDE))[1])
+        pipeline.read_slide(make_pdf(tmp_path, pages=1), 0)
+        assert limits == [steps[0]]
+
     def test_rendering_a_page_that_does_not_exist_raises(self, pipeline, tmp_path):
         # the page count is taken from the PDF before any slide is read, so this is not reachable in a run; it pins the behaviour
         pdf = make_pdf(tmp_path, pages=1)

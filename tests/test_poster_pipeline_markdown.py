@@ -396,6 +396,15 @@ def _analyse(pipeline, replies):
     return fig, client
 
 
+class TestOutputLimitLadders:
+    """Only the tokens a reply uses are billed, not the limit: every ladder starts high and asks again at most once, so a cut-off reply costs one repeat."""
+
+    @pytest.mark.parametrize("name", ["RAG_MAX_TOKENS_STEPS", "STRUCTURE_MAX_TOKENS_STEPS", "DETAILED_ANALYSIS_MAX_TOKENS_STEPS", "FIGURE_DETECTION_MAX_TOKENS_STEPS"])
+    def test_the_first_limit_is_high_and_there_is_at_most_one_larger_second_limit(self, name):
+        steps = getattr(PosterPipeline, name)
+        assert 1 <= len(steps) <= 2 and steps[0] >= 8192 and list(steps) == sorted(set(steps))
+
+
 STEPS = PosterPipeline.DETAILED_ANALYSIS_MAX_TOKENS_STEPS
 
 

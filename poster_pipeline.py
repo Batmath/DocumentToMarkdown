@@ -61,9 +61,12 @@ class PosterPipeline:
     # Text rewrite: how much of the base text it is shown, and the output budgets to try in turn.
     RAG_REFERENCE_CHARS = 16000
     TITLE_SEARCH_LINES = 12          # the title is looked for, to be removed from the text, among the first lines of the text
-    RAG_MAX_TOKENS_STEPS = (4096, 8192)
+    # Only the tokens a reply uses are billed, not the limit, so every ladder starts high enough for nearly every reply and asks again at most once:
+    # in a run of 264 posters 66 % of the structure replies stopped at 2048 and 39 % of the text rewrites at 4096, and 4 rewrites were still
+    # cut off at 8192 (those posters kept their unrewritten text).
+    RAG_MAX_TOKENS_STEPS = (8192, 16384)
     # Structure (title, authors, affiliation, sections): output budgets to try in turn when the reply is cut off.
-    STRUCTURE_MAX_TOKENS_STEPS = (2048, 4096, 8192)
+    STRUCTURE_MAX_TOKENS_STEPS = (8192, 16384)
     # Detailed analysis of one figure: output budgets to try in turn when the reply is cut off. A figure with many panels needs
     # more than 2048 tokens for the eight points the prompt asks for (about a third of the replies did). Only the tokens a reply
     # really uses are billed, not the limit, so the first limit is high enough for nearly every reply and a cut-off reply is asked

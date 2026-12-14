@@ -383,7 +383,7 @@ Typical times, without OCR (Tesseract not installed):
 ### API Usage
 
 Each talk makes:
-- one call per slide (one image, up to 8192 output tokens, usually far fewer)
+- one call per slide (one image, with a limit of 8192 output tokens, asked again with 16384 when a reply is still cut off; only the tokens a reply uses are billed, and most slides use far fewer)
 - one call for the header (the first 3 slides, or 8 when those give no title or speaker; 1 to 2 calls)
 - one call for the executive summary + key takeaways combined; a talk whose slide text exceeds 40K characters adds one condensing call per 40K characters before it
 

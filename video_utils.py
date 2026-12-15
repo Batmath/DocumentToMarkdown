@@ -827,6 +827,38 @@ def _read_wav(wav: Path) -> Tuple[np.ndarray, int]:
     return data, rate
 
 
+def detect_language(wav: Path, model_size: str = 'small', windows: int = 5, window_seconds: float = 30.0,
+                    default: str = 'en', min_confidence: float = 0.6) -> Tuple[str, float]:
+    """The language spoken in a recording: the recogniser's language probabilities for `windows` stretches of `window_seconds`
+    spread over the middle of the audio (a title jingle or a silent opening says nothing), summed per language. Returns
+    (language code, mean probability), or (`default`, probability) when no language reaches `min_confidence` or no stretch has speech."""
+    from faster_whisper import WhisperModel
+    import os
+    audio, rate = _read_wav(wav)
+    total = len(audio) / float(rate)
+    model = WhisperModel(model_size, device='cpu', compute_type='int8', cpu_threads=max(1, (os.cpu_count() or 4) - 1))
+    sums: Dict[str, float] = {}
+    used = 0
+    for k in range(windows):
+        centre = total * (0.15 + 0.7 * (k + 0.5) / windows)
+        lo = int(max(0.0, centre - window_seconds / 2) * rate)
+        piece = audio[lo:lo + int(window_seconds * rate)].astype(np.float32) / 32768.0
+        if len(piece) < rate * 5:
+            continue
+        try:
+            _, _, probs = model.detect_language(audio=piece, vad_filter=True)
+        except Exception:        # a stretch without speech: the voice filter leaves nothing to listen to
+            continue
+        used += 1
+        for lang, p in probs:
+            sums[lang] = sums.get(lang, 0.0) + float(p)
+    if not used or not sums:
+        return default, 0.0
+    best = max(sums, key=sums.get)
+    prob = sums[best] / used
+    return (best, prob) if prob >= min_confidence else (default, prob)
+
+
 def transcribe(wav: Path, model_size: str = 'small', initial_prompt: Optional[str] = None, language: Optional[str] = 'en',
                chunk_seconds: float = 180.0, overlap_seconds: float = 2.0,
                terms_for: Optional[Callable[[float, float], str]] = None) -> List[Dict[str, Any]]:
@@ -858,7 +890,8 @@ def transcribe(wav: Path, model_size: str = 'small', initial_prompt: Optional[st
         def run(with_terms: bool) -> List[Dict[str, Any]]:
             # the vocabulary first, then the terms on the slides shown in this stretch, then the last words before the chunk (they keep
             # the style and the spelling going; the recogniser keeps the end of a long prompt, so the most local text goes last)
-            parts = [base] + ([f'Terms on the slides: {terms}.'] if with_terms and terms else []) + ([tail[-300:]] if tail else [])
+            label = 'Terms on the slides: ' if language == 'en' else ''     # the label is English text
+            parts = [base] + ([f'{label}{terms}.'] if with_terms and terms else []) + ([tail[-300:]] if tail else [])
             prompt = ' '.join(p for p in parts if p)[-800:] or None
             segments, _ = model.transcribe(piece, language=language, vad_filter=True, beam_size=5, initial_prompt=prompt,
                                            condition_on_previous_text=False, word_timestamps=True)

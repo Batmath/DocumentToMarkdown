@@ -130,6 +130,8 @@ class VideoPipeline:
     """Session videos to per-talk slide PDFs and markdown."""
 
     VISION_MODEL = LazyModel("sonnet", "VISION_MODEL")
+    CHECK_MODEL = LazyModel("sonnet", "CHECK_MODEL")       # the note check and its key points: reads the whole talk
+    CHECK_STEPS = (8192, 16384)                           # reply limits of a check call (the model thinks before it answers)
     SUMMARY_MODEL = LazyModel("haiku", "SUMMARY_MODEL")    # intro, Q&A and moderation summaries: plain text, no image
     SAME_PERSON = 0.7                                      # voice prints of two talks this alike are one presenter
     READ_VERSION = 5                                       # part of the reading cache key: a prompt change rereads the slides
@@ -187,6 +189,14 @@ When several people answer one question, give each their own **A** line. Do not 
 From the title slide first, and from the introduction only where the slide does not say it, give the talk's exact title, the presenting speaker's name and affiliation, and the co-authors or contributors the title slide lists. Spell names as the slide does. Use null for anything not given. Answer with JSON only:
 {{"title": "...", "speaker": "...", "affiliation": "...", "coauthors": ["..."]}}"""
 
+    KEYPOINTS_PROMPT = """You list what a listener would want to keep from a recorded conference talk. The talk can be on any subject (science, technology, business, organisation). The transcript comes from an automatic speech recogniser and mishears names and technical words: judge meaning, never spelling.
+
+TRANSCRIPT:
+\"\"\"{transcript}\"\"\"
+
+List the key points of what was said: the findings, results, numbers, arguments, examples, recommendations and conclusions (at most 30, fewer for a short talk; each one sentence). Leave out greetings, thanks and housekeeping. Answer with JSON only:
+{{"key_points": ["..."]}}"""
+
     QUALITY_PROMPT = """You check a note written by a model from a recorded conference talk. The talk can be on any subject (science, technology, business, organisation). The transcript comes from an automatic speech recogniser and mishears names and technical words ("CTA4" for CTLA-4): judge meaning, never spelling.
 
 TRANSCRIPT (what was said):
@@ -198,16 +208,18 @@ SOURCES (the text and figures read from the talk's slides, and the published abs
 NOTE (written from the transcript and the sources; this is what you check):
 \"\"\"{note}\"\"\"
 
-1. List the key points of what was said: the findings, results, numbers, arguments, examples, recommendations and conclusions a listener would want to keep (at most 30, fewer for a short talk). Leave out greetings, thanks and housekeeping.
-2. For each key point, decide whether the NOTE or the SOURCES give it, in any wording.
-3. Find the NOTE's statements that may not be supported (at most 12). For each, first write what the TRANSCRIPT says about it and what the SOURCES say about it, then judge:
+KEY POINTS of the talk (listed from the transcript alone):
+{points}
+
+1. For each key point, decide whether the NOTE or the SOURCES give it, in any wording.
+2. Find the NOTE's statements that may not be supported (at most 12). For each, first write what the TRANSCRIPT says about it and what the SOURCES say about it, then judge:
 - "none": the transcript or the sources support it, in any wording. A number, name or result printed in the SOURCES supports it even when the speaker did not say it aloud; a misheard name written the way the slides spell it is supported. A statement the NOTE gives as coming from the abstract or a slide ("the abstract reports ...") is judged against that source alone, not against the speech.
 - "not said": neither the transcript nor the sources say it (an explanation, label or background the speaker did not give).
 - "stronger": stronger or more general than both (a hedge dropped, one subgroup made the whole, a question made a conclusion).
 - "different": the transcript and sources say something else.
 
-Answer with JSON only, "claim" quoting the NOTE's words (at most 25 words):
-{{"key_points": [{{"point": "...", "in_note": true}}], "unsupported": [{{"claim": "...", "transcript": "...", "sources": "...", "problem": "none"}}]}}"""
+Answer with JSON only, "n" the key point's number, "claim" quoting the NOTE's words (at most 25 words):
+{{"key_points": [{{"n": 1, "in_note": true}}], "unsupported": [{{"claim": "...", "transcript": "...", "sources": "...", "problem": "none"}}]}}"""
 
     CORRECT_PROMPT = """You correct a note written by a model from a recorded conference talk. The talk can be on any subject. A check found statements in the note that the talk does not support; each finding gives the claim as the check put it, "note_text" (the note's own sentence the claim is about, copied exactly), what the transcript and the sources say about it, and the problem.
 
@@ -281,7 +293,9 @@ SECTION 2: Key Takeaways: 4 to 7 markdown bullets ("- "), one sentence each, eac
 
     def __init__(self, input_path: str, output_dir: str = 'output_videos', abstract_book: Optional[str] = None,
                  recursive: bool = False, whisper_model: str = 'small', sample_fps: float = vu.SAMPLE_FPS,
-                 debug: bool = False):
+                 debug: bool = False, language: Optional[str] = None):
+        self.language = language            # spoken language forced by the user; None: detected for each video
+        self.language_used: Optional[str] = None
         self.input_path = Path(input_path)
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -328,7 +342,7 @@ SECTION 2: Key Takeaways: 4 to 7 markdown bullets ("- "), one sentence each, eac
         `system` is instructions shared by many calls: sent as a cached block, so that after the first call it is read from the cache.
         Returns (text, complete)."""
         extra = {'system': [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]} if system else {}
-        if model is not None and str(model) == str(self.SUMMARY_MODEL):
+        if model is not None and 'haiku' in str(model):
             # the summary model thinks before it answers unless told not to: on a long talk the thinking used most of the reply
             # limit, so the answer was cut off (and paid for as output). Its tasks (summaries, Q&A, checks) need no thinking.
             extra['thinking'] = {'type': 'disabled'}
@@ -568,14 +582,27 @@ SECTION 2: Key Takeaways: 4 to 7 markdown bullets ("- "), one sentence each, eac
     def stage_transcript(self, video: Path, work: Path, vocabulary: str, slides: Optional[List[vu.SlideSegment]] = None,
                          ocr: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         path = work / f'transcript_{self.whisper_model}_v{self.TRANSCRIPT_VERSION}.json'
-        if path.exists():
+        lang_file = work / 'language.txt'
+        cached = lang_file.read_text(encoding='utf-8').strip() if lang_file.exists() else 'en'   # earlier runs were all English
+        if path.exists() and (not self.language or self.language == cached):
+            self.language_used = cached
             return json.loads(path.read_text(encoding='utf-8'))
         logger.info(f"  [4/7] Transcribing locally (faster-whisper '{self.whisper_model}' on the CPU; this is the slow step)")
         t0 = time.time()
         wav = work / 'audio.wav'
         if not wav.exists():
             vu.extract_audio(video, wav)
-        prompt = ('A scientific oncology conference talk. ' + vocabulary)[:400] if vocabulary else None
+        language = self.language
+        if not language:
+            language, confidence = vu.detect_language(wav, self.whisper_model)
+            logger.info(f"        spoken language: {language} ({confidence:.0%} sure)" if confidence >= 0.6 else
+                        f"        spoken language not clear ({confidence:.0%} for the best guess): taken as {language}")
+        else:
+            logger.info(f"        spoken language: {language} (given)")
+        self.language_used = language
+        # the opening words of the prompt are English text: only for an English talk
+        intro = 'A scientific oncology conference talk. ' if language == 'en' else ''
+        prompt = (intro + vocabulary)[:400] if (intro or vocabulary) else None
         terms = [(s, vu.slide_terms(t)) for s, t in zip(slides or [], ocr or [])]
         # words on many slides are the footer or the logo ("University of Chicago Medicine"): no help, and they get repeated
         counts: Dict[str, int] = {}
@@ -600,8 +627,10 @@ SECTION 2: Key Takeaways: 4 to 7 markdown bullets ("- "), one sentence each, eac
                         seen.add(w.lower())
                         out.append(w)
             return ', '.join(out)[:300]
-        segments = vu.transcribe(wav, self.whisper_model, initial_prompt=prompt, terms_for=terms_for if terms else None)
+        segments = vu.transcribe(wav, self.whisper_model, initial_prompt=prompt, language=language,
+                                 terms_for=terms_for if terms else None)
         vu.save_json(path, segments)
+        lang_file.write_text(language, encoding='utf-8')
         try:
             wav.unlink()
         except OSError:
@@ -1518,6 +1547,8 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
         md.append(f"processing_date: {datetime.now().strftime('%Y-%m-%d')}")
         md.append(f"vision_model: {self.VISION_MODEL}")
         md.append(f"whisper_model: {self.whisper_model}")
+        if self.language_used:
+            md.append(f"spoken_language: {self.language_used}")
         if quality:
             md.append(f"note_completeness: {quality['completeness']}")
             md.append(f"unsupported_statements: {quality['unsupported']}")
@@ -1634,7 +1665,8 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
                 again = self.check_note(work, f"{name}#check{r}b", transcript, self.checked_text(fixed), sources)
                 if not again:
                     break
-            # the check lists its key points afresh each time: a difference of one key point in completeness is noise, not a loss
+            # the key points are fixed and the checks vote, but whether a point is in the note is still the model's judgement: one
+            # key point more or less is noise, not a loss
             margin = 1 / max(quality['key_points'], 1) + 1e-9
             if again['completeness'] < quality['completeness'] - margin:
                 logger.info(f"        {name}: round {r} lost completeness ({quality['completeness']} -> {again['completeness']}); dropped")
@@ -1667,40 +1699,130 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
             vu.save_json(path, cache)
         return edits
 
+    def check_runs(self) -> int:
+        """How many times a note is checked, the majority deciding (the models allow no temperature 0, so one check differs a little
+        from the next). The larger model answers the same way each time, so once is enough (env CHECK_RUNS sets it); the smaller
+        one differs enough to need three."""
+        try:
+            return max(1, int(os.environ['CHECK_RUNS']))
+        except (KeyError, ValueError):
+            return 3 if 'haiku' in str(self.CHECK_MODEL) else 1
+
+    def key_points(self, work: Optional[Path], name: str, transcript: str) -> List[str]:
+        """The key points of a talk, listed from the transcript alone (so that what the note leaves out is measured against what was
+        said, not against what the note happens to cover). Made once per talk: cached in the work folder and in memory."""
+        key = hashlib.sha1('\n'.join((self.KEYPOINTS_PROMPT, transcript)).encode('utf-8')).hexdigest()[:16]
+        memory = self.__dict__.setdefault('_points', {})
+        if key in memory:
+            return memory[key]
+        path = work / 'quality.json' if work else None
+        cache = json.loads(path.read_text(encoding='utf-8')) if path and path.exists() else {}
+        entry = cache.get(f"{name}#keypoints", {})
+        if entry.get('key') == key and entry.get('points'):
+            memory[key] = entry['points']
+            return entry['points']
+        points = []
+        for attempt in range(2):
+            reply, _ = self._call([{"type": "text", "text": self.KEYPOINTS_PROMPT.format(transcript=transcript[:120000])}],
+                                  self.CHECK_STEPS, model=self.CHECK_MODEL)
+            found = _parse_json(reply) if reply else None
+            if isinstance(found, dict) and isinstance(found.get('key_points'), list):
+                points = [str(p).strip() for p in found['key_points'] if str(p).strip()][:30]
+            if points:
+                break
+        if points:
+            memory[key] = points
+            if path:
+                cache = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+                cache[f"{name}#keypoints"] = {'key': key, 'points': points}
+                vu.save_json(path, cache)
+        return points
+
+    @staticmethod
+    def _same_claim(a: str, b: str) -> bool:
+        """Whether two findings quote the same statement of the note (they quote it loosely, so by shared words)."""
+        words = lambda t: set(re.findall(r'[a-z0-9][a-z0-9-]{2,}', t.lower()))
+        x, y = words(a), words(b)
+        return bool(x and y) and len(x & y) / len(x | y) >= 0.4
+
+    def vote(self, runs: List[Dict[str, Any]], count: int) -> Tuple[List[bool], List[Dict[str, str]]]:
+        """The result most of the checks agree on. `runs` are the parsed replies; `count` the number of key points. A key point is in
+        the note when at least half the runs say so; a finding stands when more than half the runs make it (the same statement,
+        however it is quoted), with the problem most of them name."""
+        k = len(runs)
+        given = [sum(1 for r in runs if n in r['given']) for n in range(1, count + 1)]
+        in_note = [g * 2 >= k for g in given]
+        groups: List[List[Dict[str, str]]] = []
+        for r in runs:
+            taken = set()
+            for f in r['findings']:
+                for i, g in enumerate(groups):
+                    if i not in taken and self._same_claim(f['claim'], g[0]['claim']):
+                        g.append(f)
+                        taken.add(i)
+                        break
+                else:
+                    groups.append([f])
+                    taken.add(len(groups) - 1)
+        findings = []
+        for g in groups:
+            if len(g) * 2 > k:
+                problem = max(self.PROBLEMS, key=lambda p: sum(1 for f in g if f['problem'] == p))
+                findings.append(next(f for f in g if f['problem'] == problem))
+        return in_note, findings
+
     def check_note(self, work: Path, name: str, transcript: str, note: str, sources: str = '') -> Optional[Dict[str, Any]]:
-        """The note checked by the summary model, for any subject. `note` is what was written from the speech (introduction,
+        """The note checked by the check model, for any subject. `note` is what was written from the speech (introduction,
         what was said, Q&A, summary, takeaways); `sources` is what it may also draw on and is not checked (slide readings, the
-        abstract). Gives the key points of what was said and whether the note or sources give each (misheard words judged by
-        meaning), and the note's statements neither the transcript nor the sources support, each with its problem. Returns
-        {completeness, unsupported, key_points, missing, unsupported_list}, cached in the work folder by content; None on failure."""
+        abstract). The talk's key points are listed from the transcript alone (key_points); the check says whether the note or
+        sources give each (misheard words judged by meaning) and finds the note's statements neither the transcript nor the
+        sources support, each with its problem. The check runs check_runs() times and the majority decides, because the model
+        answers a little differently each time. Returns {completeness, unsupported, key_points, missing, unsupported_list,
+        findings}, cached in the work folder by content; None on failure."""
         if len(transcript.split()) < 50:
             return None
-        key = hashlib.sha1('\n'.join((self.QUALITY_PROMPT, transcript, sources, note)).encode('utf-8')).hexdigest()[:16]
+        points = self.key_points(work, name.split('#')[0], transcript)
+        if not points:
+            logger.warning(f"        key points of {name} could not be listed: no quality scores for this note")
+            return None
+        listed = '\n'.join(f"{i}. {p}" for i, p in enumerate(points, 1))
+        key = hashlib.sha1('\n'.join((self.QUALITY_PROMPT, str(self.CHECK_MODEL), str(self.check_runs()), transcript, sources, note,
+                                      listed)).encode('utf-8')).hexdigest()[:16]
         path = work / 'quality.json' if work else None
         cache = json.loads(path.read_text(encoding='utf-8')) if path and path.exists() else {}
         if cache.get(name, {}).get('key') == key:
             return cache[name]
-        prompt = self.QUALITY_PROMPT.format(transcript=transcript[:120000], sources=sources[:200000] or '(none)', note=note[:120000])
-        points = []
-        for attempt in range(2):          # a reply that cannot be used (no JSON, no key points) is asked for once more
-            reply, _ = self._call([{"type": "text", "text": prompt}], (4096, 8192), model=self.SUMMARY_MODEL)
-            found = _parse_json(reply) if reply else None
-            if isinstance(found, dict) and isinstance(found.get('key_points'), list):
-                points = [p for p in found['key_points'] if isinstance(p, dict) and p.get('point')]
-            if points:
-                break
-        if not points:
-            logger.warning(f"        note check of {name} failed twice: no quality scores for this note")
+        prompt = self.QUALITY_PROMPT.format(transcript=transcript[:120000], sources=sources[:200000] or '(none)', note=note[:120000],
+                                            points=listed)
+
+        def one_run(_: int) -> Optional[Dict[str, Any]]:
+            for attempt in range(2):          # a reply that cannot be used (no JSON, no key points) is asked for once more
+                reply, _ok = self._call([{"type": "text", "text": prompt}], self.CHECK_STEPS, model=self.CHECK_MODEL)
+                found = _parse_json(reply) if reply else None
+                if isinstance(found, dict) and isinstance(found.get('key_points'), list) and found['key_points']:
+                    given = {int(p['n']) for p in found['key_points']
+                             if isinstance(p, dict) and str(p.get('n', '')).isdigit() and p.get('in_note')}
+                    # a finding counts only with the note's words and a problem named after the evidence was written down
+                    findings = [{k: str(u.get(k) or '').strip() for k in ('claim', 'problem', 'transcript', 'sources')}
+                                for u in (found.get('unsupported') or [])
+                                if isinstance(u, dict) and str(u.get('claim') or '').strip() and u.get('problem') in self.PROBLEMS]
+                    return {'given': given, 'findings': findings}
             return None
-        missing = [p['point'] for p in points if not p.get('in_note')]
-        # a finding counts only with the note's words and a problem named after the evidence was written down ("none" does not count)
-        findings = [{k: str(u.get(k) or '').strip() for k in ('claim', 'problem', 'transcript', 'sources')}
-                    for u in (found.get('unsupported') or [])
-                    if isinstance(u, dict) and str(u.get('claim') or '').strip() and u.get('problem') in self.PROBLEMS]
+
+        runs_wanted = self.check_runs()
+        with ThreadPoolExecutor(max_workers=runs_wanted) as pool:
+            runs = [r for r in pool.map(one_run, range(runs_wanted)) if r]
+        if not runs:
+            logger.warning(f"        note check of {name} failed: no quality scores for this note")
+            return None
+        in_note, findings = self.vote(runs, len(points))
+        missing = [p for p, ok in zip(points, in_note) if not ok]
         unsupported = [f"{u['claim']} ({u['problem']}" + (f"; said: {u['transcript']})" if u['transcript'] else ')') for u in findings]
         result = {'key': key, 'completeness': round(1 - len(missing) / len(points), 2), 'unsupported': len(unsupported),
-                  'key_points': len(points), 'missing': missing, 'unsupported_list': unsupported, 'findings': findings}
+                  'key_points': len(points), 'missing': missing, 'unsupported_list': unsupported, 'findings': findings,
+                  'runs': len(runs)}
         if path:
+            cache = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
             cache[name] = result
             vu.save_json(path, cache)
         return result
@@ -1741,8 +1863,10 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
 
     def write_overview(self, out: Path, video: Path, seg: Dict[str, Any], talks: List[Dict[str, Any]],
                        segments: List[Dict[str, Any]], info: Dict[str, Any],
-                       loose: Optional[List[Tuple[vu.SlideSegment, Dict[str, Any]]]] = None) -> List[str]:
-        """The session overview, and a note of its own for each panel discussion. Returns the names of the panel notes."""
+                       loose: Optional[List[Tuple[vu.SlideSegment, Dict[str, Any]]]] = None,
+                       warnings: Optional[List[str]] = None) -> List[str]:
+        """The session overview, and a note of its own for each panel discussion. Returns the names of the panel notes.
+        `warnings` (see split_warnings) are listed in the overview for a person to check."""
         title = seg.get('session_title') or video.stem
         other, panels = [], []
         for p in seg['parts']:
@@ -1787,6 +1911,9 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
                 md.append(f"### [{vu.fmt_time(s.start)}] {r.get('key_point') or 'Slide'}\n")
                 if (r.get('text') or '').strip():
                     md.append(self._demote(r['text'].strip()) + '\n')
+        if warnings:
+            md += ['## To check in the split of this session\n', 'The split into talks is made automatically; these points look odd:\n']
+            md += [f"- {w}" for w in warnings] + ['']
         (out / '00_Session_Overview.md').write_text(no_dashes('\n'.join(md)), encoding='utf-8')
         return panels
 
@@ -1814,6 +1941,71 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
             for j, t in enumerate(chunk):
                 sheet.paste(t, ((j % cols) * 322, (j // cols) * (h + 2)))
             sheet.save(work / f"debug_slides_{k // 48 + 1}.jpg", quality=85)
+
+    # ── checks on the split ──────────────────────────────────────────────────────────────────
+    MIN_TALK_SECONDS = 240          # a talk shorter than this is probably part of another talk or of the chair's remarks
+    FEW_SLIDES = 3                  # a talk of FEW_SLIDES_SECONDS or more with fewer slides than this is suspect
+    FEW_SLIDES_SECONDS = 600
+    MIN_WORDS_PER_MINUTE = 40       # normal speech is about 120 to 160; a talk below this has hardly any speech in it
+
+    @classmethod
+    def split_warnings(cls, parts: List[Dict[str, Any]], slides: List[vu.SlideSegment], talk_of: Dict[int, Dict[str, Any]],
+                       segments: List[Dict[str, Any]], abstracts: Optional[List[Dict[str, Any]]] = None) -> List[str]:
+        """What looks wrong in the split of a session into talks, so that a person can check it (the split is the model's reading of
+        the video and no later step corrects it): a talk that is very short, has no or few slides or almost no speech, has no
+        identified speaker or the same speaker as another talk; a slide that stays up across the boundary of two talks; and a number
+        of talks that differs from the abstracts the book lists for the session."""
+        out: List[str] = []
+        talks: Dict[int, Dict[str, Any]] = {}
+        for p in parts:
+            if p['type'] == 'talk' and p.get('talk'):
+                t = talks.setdefault(p['talk'], {'seconds': 0.0, 'words': 0, 'part': p})
+                t['seconds'] += p['end'] - p['start']
+                t['words'] += len(vu.text_between(segments, p['start'], p['end']).split())
+        if not talks:
+            return ['no talk was found in this session: the whole recording is taken as moderation or discussion']
+        shown = {n: sum(1 for s in slides if talk_of.get(s.index, {}).get('_n') == n) for n in talks}
+        for n, t in sorted(talks.items()):
+            minutes, speaker = t['seconds'] / 60, (t['part'].get('speaker') or '').strip()
+            who = f"talk {n} ({speaker or 'speaker not identified'}, at {vu.fmt_time(t['part']['start'])})"
+            if not speaker:
+                out.append(f"{who}: the speaker was not identified")
+            if t['seconds'] < cls.MIN_TALK_SECONDS:
+                out.append(f"{who} lasts only {minutes:.1f} minutes: it may be a part of another talk, or the chair's remarks")
+            if shown[n] == 0 and t['seconds'] >= cls.MIN_TALK_SECONDS:
+                out.append(f"{who} has no slides in {minutes:.0f} minutes")
+            elif 0 < shown[n] < cls.FEW_SLIDES and t['seconds'] >= cls.FEW_SLIDES_SECONDS:
+                out.append(f"{who} has only {shown[n]} slides in {minutes:.0f} minutes")
+            if t['seconds'] >= 60 and t['words'] / minutes < cls.MIN_WORDS_PER_MINUTE:
+                out.append(f"{who} has almost no speech ({t['words'] / minutes:.0f} words a minute)")
+        # one person may chair and speak, or give two talks; the same speaker is suspect only where one talk looks cut in two: the
+        # second talk follows the first with nothing between (no moderation, no Q&A) and has a similar title, or a missing one
+        words = lambda t: set(re.findall(r'[a-z0-9]{4,}', (t or '').lower()))
+        name_of = lambda p: re.sub(r'\s+', ' ', re.sub(r'\b(dr|prof|professor|md|phd)\b\.?', '', (p.get('speaker') or '').lower())).strip()
+        in_order = sorted(parts, key=lambda p: p['start'])
+        for p, q in zip(in_order, in_order[1:]):
+            if p['type'] == q['type'] == 'talk' and p['talk'] != q['talk'] and name_of(p) and name_of(p) == name_of(q):
+                a, b = words(p.get('title')), words(q.get('title'))
+                if not a or not b or len(a & b) / len(a | b) >= 0.5:
+                    out.append(f"talks {p['talk']} and {q['talk']} follow each other with the same speaker ({name_of(p)}) and a similar title: "
+                               f"one talk may have been split in two")
+        ordered = sorted((p for p in parts if p['type'] in ('talk', 'qa')), key=lambda p: p['start'])
+        for p, q in zip(ordered, ordered[1:]):
+            if p['talk'] != q['talk'] and abs(p['end'] - q['start']) < 1.0:
+                for s in slides:
+                    for a, b in s.visits:
+                        if a < q['start'] - 10 and b > q['start'] + 10:
+                            out.append(f"the slide shown at {vu.fmt_time(a)} stays on screen until {vu.fmt_time(b)}, across the boundary between "
+                                       f"talk {p['talk']} and talk {q['talk']} at {vu.fmt_time(q['start'])}")
+                            break
+        if abstracts:
+            listed = {str(a['number']).upper() for a in abstracts}
+            matched = {str(t['part'].get('abstract_number')).upper() for t in talks.values() if t['part'].get('abstract_number')}
+            if len(talks) != len(abstracts) or listed - matched:
+                left = sorted(listed - matched)
+                out.append(f"the abstract book lists {len(abstracts)} oral abstracts for this session, the split has {len(talks)} talks"
+                           + (f"; no talk was matched to abstract {', '.join(left)}" if left else ''))
+        return out
 
     # ── one video ────────────────────────────────────────────────────────────────────────────
     @staticmethod
@@ -1892,6 +2084,9 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
             sentences = vu.sentences(segments)
 
             talks_meta, talk_of = self.assign_slides(slides, seg['parts'], ocr)
+            warnings = self.split_warnings(seg['parts'], slides, talk_of, segments, abstracts)
+            for w in warnings:
+                logger.warning(f"        check the split: {w}")
 
             readings = self.stage_read(work, slides, pages, ocr, sentences, talk_of, session_title)
             logger.info("  [7/7] Writing PDFs and notes")
@@ -1905,7 +2100,7 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
                 {'talk': w['number'], 'speaker': w['speaker'], 'title': w['title'], 'affiliation': talks_meta[w['number']].get('affiliation')}
                 for w in written]})
             loose = [(s, readings[s.index]) for s in slides if s.index not in talk_of and not readings[s.index].get('error')]
-            panels = self.write_overview(out, video, seg, written, segments, info, loose)
+            panels = self.write_overview(out, video, seg, written, segments, info, loose, warnings)
             # notes of an earlier run whose talks or titles changed would sit beside the new ones, and the session folder holds
             # only the notes, their PDFs and the transcript (contact sheets of earlier runs go): remove the rest
             keep = {w['name'] for w in written} | set(panels)
@@ -1922,7 +2117,8 @@ Answer with JSON only: {{"boundaries": [{{"id": <stretch id>, "start": <seconds>
                     vu.save_json(qpath, {k: v for k, v in checks.items() if k.split('#')[0] in keep})
             if self.debug:
                 self.write_debug(work, out, slides, pages, talk_of)
-            self._log(video, info, len(slides), len(written), 'OK', time.time() - t_start)
+            self._log(video, info, len(slides), len(written), 'OK' + (f', {len(warnings)} to check' if warnings else ''),
+                      time.time() - t_start)
             logger.info(f"Done: {len(written)} talks, {len(slides)} slides -> {out}")
             return True
         except Exception as exc:
@@ -1953,6 +2149,8 @@ def main():
     ap.add_argument('--recursive', action='store_true', help='also look in sub-folders (Day1, Day2 ...)')
     ap.add_argument('--whisper-model', default='small', choices=['tiny', 'base', 'small', 'medium', 'large-v3'],
                     help="speech model: 'small' (default) runs at about 1/4 of real time on a laptop CPU; 'medium' is more accurate and about 3x slower")
+    ap.add_argument('--language', default=None, help="spoken language as a two letter code (en, de, fr ...); by default it is "
+                    "detected for each video. The notes are written in English whatever the language spoken.")
     ap.add_argument('--sample-fps', type=float, default=vu.SAMPLE_FPS, help='frames per second sampled for slide detection')
     ap.add_argument('--reuse-segments', action='store_true', help='reuse the cached talk segmentation when rebuilding the notes after a pipeline change')
     ap.add_argument('--no-skip', action='store_true', help='redo videos that already have output')
@@ -1971,7 +2169,7 @@ def main():
     out = validate_output_path(args.output)
     book = str(validate_path(args.abstract_book, must_exist=True, allow_dir=False)) if args.abstract_book else None
     pipe = VideoPipeline(str(src if args.input is None else validate_path(args.input)), str(out), book, args.recursive,
-                         args.whisper_model, args.sample_fps, args.debug)
+                         args.whisper_model, args.sample_fps, args.debug, args.language)
     if args.single:
         pipe.process_video(src, skip_existing=not args.no_skip, reuse_segments=args.reuse_segments)
     else:

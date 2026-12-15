@@ -72,6 +72,7 @@ Output goes to `output_videos/notes/<Day>/<Session>/` and `output_videos/slides/
 | `--abstract-book` | Abstract book PDF. Used to name the talks, help the speech recogniser spell drug and author names, and add the abstract to each matched talk |
 | `--recursive` | Also look in sub-folders |
 | `--whisper-model` | `small` (default, about 1/4 to 1/3 of real time on a laptop CPU) or `medium` (more accurate, about 3x slower); also `tiny`, `base`, `large-v3` |
+| `--language` | Spoken language as a two letter code (`en`, `de`, `fr` ...). By default it is detected for each video from five 30 second stretches of speech (the result and its confidence are logged; below 60% sure, English is taken). The notes are written in English whatever the language spoken. The code is stored as `spoken_language` in each note |
 | `--sample-fps` | Frames per second sampled for slide detection (default 1) |
 | `--reuse-segments` | Reuse the cached talk segmentation when rebuilding the notes after a pipeline change (skips the talk-finding calls) |
 | `--no-skip` | Redo videos that already have a session overview |
@@ -164,16 +165,22 @@ title and co-authors are read from the title slide reading by the summary model.
 Each talk note records two checks in its front matter (also columns in the session overview), kept apart so that a weak transcript is
 not blamed on the note:
 
-- **`note_completeness`**: after the note is written, the summary model reads the talk's transcript, lists the key points of what was
-  said (findings, numbers, arguments, examples, recommendations, conclusions) and checks each against the note. Misheard words are
-  judged by meaning ("CTA4" is CTLA-4), slide text the speaker never talked about is not counted, and it works for a talk on any
-  subject.
+- **`note_completeness`**: the talk's key points (findings, numbers, arguments, examples, recommendations, conclusions) are listed
+  once from the transcript alone, so that completeness measures what the note leaves out of what was said and not what the note
+  happens to cover. The list is cached per talk. The check then says for each point whether the note or the sources give it.
+  Misheard words are judged by meaning ("CTA4" is CTLA-4), slide text the speaker never talked about is not counted, and it works for
+  a talk on any subject.
 - **`unsupported_statements`**: the check is given what was written from the speech (introduction, what was said, Q&A, summary,
   takeaways) apart from its sources (the slide readings and the abstract), which are not checked. For each doubtful statement it
   first writes what the transcript and the sources say about it, then judges it: supported (not counted), not said, stronger than
   said (a dropped hedge, a subgroup made the whole, a question made a conclusion) or different. A number printed on a slide supports
-  a statement even when the speaker did not say it aloud. In a test with three planted errors (a wrong number, a dropped hedge, an
-  added explanation) it found all three, with no false findings.
+  a statement even when the speaker did not say it aloud.
+- **Check model and repeatability**: the check runs on the larger model (`CHECK_MODEL`, Sonnet by default). The models accept no
+  temperature 0, so two checks of the same text differ a little. In a test with six planted errors (changed numbers, dropped hedges,
+  an invented sentence) in each of three notes, the larger model found 4, 4 and 6 of them in every run, with 0 to 2 findings on the
+  unchanged notes; the smaller model found 3 to 4, 0 and 2 to 3, and its runs disagreed with each other. The smaller model
+  (`CHECK_MODEL=<haiku id>`) therefore runs three times and a finding counts only if at least two runs make it; set `CHECK_RUNS` to
+  change the number of runs.
 - **Correction**: when the check finds unsupported statements, the summary model is given them with their evidence (what the
   transcript and the sources say) and proposes the smallest edits that make the note say only that, as strongly as it was said: a
   dropped qualifier put back, a generalisation narrowed, an added explanation removed, a number corrected. The check quotes claims
@@ -182,10 +189,11 @@ not blamed on the note:
   edit is judged by that recheck: an edit whose new text the recheck still flags is dropped (that statement stays as written), the
   others are kept. Findings the recheck makes in text no edit touched are not held against the edits, because the check finds a
   somewhat different set each time; they go to the next round. A round is dropped as a whole if the note lost completeness (beyond one
-  key point, the check's own noise). This runs for up to two rounds (`CORRECTION_ROUNDS`). `unsupported_statements` is the count after this step, and `corrected_statements` the number of
+  key point, which is within the model's own noise). This runs for up to two rounds (`CORRECTION_ROUNDS`). `unsupported_statements` is the count after this step, and `corrected_statements` the number of
   edits kept. In a test with three planted errors in a summary, all three were found and corrected, with completeness unchanged.
 - The missed points and the unsupported statements, each with what was said instead, the first check and the edits are listed in
-  `quality.json` in the work cache. Check and correction cost about two cents per talk.
+  `quality.json` in the work cache. The check reads the whole talk with the larger model, so check and correction cost roughly
+  25 to 50 cents per talk (about 2 cents with the smaller model).
 - **`transcript_confidence`**: the speech recogniser's mean confidence in the words of the talk (0 to 1). A low value means poor audio,
   a strong accent or crosstalk.
 
@@ -204,6 +212,16 @@ The talks are found automatically in three steps:
    transcript line (the line is then read in half-second windows). Voice prints are cached as `voices.npy`; this step adds 3 to 5
    minutes of CPU time per session.
 
+### Checks on the split
+
+The split into talks is the model's reading of the video and no later step corrects it, so the pipeline lists what looks wrong: in the
+log, in the session overview (section "To check in the split of this session") and as a count in `processing_log.txt`. It reports a
+talk shorter than 4 minutes, a talk without slides (or with fewer than 3 in 10 minutes or more), a talk with almost no speech (under 40
+words a minute), a talk whose speaker was not identified, two talks with the same speaker, a slide that stays on screen across the
+boundary of two talks, a session in which no talk was found, and a number of talks that differs from the abstracts the book lists for
+the session (naming the abstract that no talk matched). The limits are class constants (`MIN_TALK_SECONDS`, `FEW_SLIDES`,
+`MIN_WORDS_PER_MINUTE`).
+
 ## Privacy and cost
 
 - Speech recognition and the voice prints run locally; the audio never leaves the machine. The speech model and the speaker model are
@@ -212,6 +230,9 @@ The talks are found automatically in three steps:
 
 ## Known Limitations
 
+- The language is detected from five stretches of the recording. A talk in which the language changes (a talk with a long passage in a
+  second language) is transcribed in the language detected; give `--language` to force one. The notes are always written in English;
+  a German test talk came out as an English summary, though the prompts do not demand it.
 - The transcript is automatic: names and drug codes may be misspelled. The vision reading uses the slide's spelling, and the abstract
   vocabulary helps, but "What was said" can still carry a misheard word.
 - Text under an inset that overlaps the slide cannot be recovered.

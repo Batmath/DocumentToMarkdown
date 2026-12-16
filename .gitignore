@@ -35,6 +35,7 @@ output_talks/
 output_presentations/
 output_outlook/
 output_ci/
+output_videos*/
 test_output_*/
 test_paper_output/
 figures/
@@ -124,6 +125,14 @@ superseded/
 *.eml
 *.csv
 *.tsv
+# Videos and audio
+*.mp4
+*.m4v
+*.mov
+*.mkv
+*.webm
+*.avi
+*.wav
 
 # Posit project files
 .posit/

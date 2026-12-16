@@ -80,6 +80,16 @@ Each markdown file has a header (title, speaker, affiliation, event and session,
 an executive summary, then one section per slide with the slide's text, a key point and, where the slide shows a figure,
 a quoted vision description, and the key takeaways.
 
+**Session videos** (recordings with the slide beside a speaker inset; one video may hold several talks):
+```bash
+python video_pipeline.py --input "path/to/Presentations" --recursive --abstract-book "path/to/Abstract Book.pdf"
+# one video, with contact sheets of the detected slides for checking:
+python video_pipeline.py --single "path/to/session.mp4" --abstract-book "path/to/Abstract Book.pdf" --debug
+```
+Per talk: a PDF of its slides (one page per slide in its final build state) and a markdown note with, per slide, the slide
+content and a summary of what the speaker said, plus the introduction, the Q&A and the abstract from the abstract book.
+Per session: an overview note and the transcript. Speech is transcribed locally (faster-whisper); see [README_Videos.md](README_Videos.md).
+
 **Presentations:**
 ```bash
 python presentation_pipeline.py --input "path/to/presentations"
@@ -131,6 +141,7 @@ Each pipeline also has specialized flags — see the pipeline-specific documenta
 - [Patent Pipeline flags](README_Patents.md#command-line-interface) — `--no-vision`, `--claims-only`, `--budget`, `--ocr-engine`
 - [Talk Pipeline flags](README_Talks.md#command-line-interface) — `--metadata`
 - [Presentation Pipeline flags](README_Presentations.md#command-line-interface) — `--no-vision`
+- [Video Pipeline flags](README_Videos.md#command-line-interface) — `--abstract-book`, `--whisper-model`, `--reuse-segments`, `--debug`
 - [Outlook Pipeline flags](README_Outlook.md#command-line-interface) — `--folder`, `--no-attachments`, `--limit`
 
 ## Output Structure
@@ -253,6 +264,7 @@ output_outlook/
 | [Poster Pipeline](README_Posters.md) | Deep dive — architecture, processing stages, figure analysis, quality scoring |
 | [Patent Pipeline](README_Patents.md) | Deep dive — claims parsing, SMILES extraction, text quality repair, semantic classification |
 | [Talk Pipeline](README_Talks.md) | Deep dive — slide extraction, OCR pre-pass, summary generation, batch processing |
+| [Video Pipeline](README_Videos.md) | Session recordings: slide detection, local transcription, talk segmentation, per-slide speech summaries |
 | [Presentation Pipeline](README_Presentations.md) | Deep dive — PPTX/PDF extraction, classification detection, action items, naming schemes |
 | [Outlook Pipeline](README_Outlook.md) | Deep dive — email threading, incremental processing, attachment routing |
 

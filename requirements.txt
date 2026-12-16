@@ -31,6 +31,16 @@ Pillow>=10.0.0
 # Vision LLM integration (required by all pipelines)
 anthropic>=0.18.0
 
+# Session videos (video_pipeline.py): local speech recognition and a bundled ffmpeg binary (no system install needed)
+faster-whisper>=1.0.0
+imageio-ffmpeg>=0.5.0
+opencv-python>=4.8.0
+numpy>=1.24.0
+# Voice prints for talk boundaries (speaker_id.py): a 26 MB ONNX speaker model from Hugging Face, run on the CPU
+onnxruntime>=1.16.0
+huggingface_hub>=0.20.0
+scipy>=1.10.0
+
 # Crossref lookups (crossref_meta.py)
 requests>=2.28.0
 
